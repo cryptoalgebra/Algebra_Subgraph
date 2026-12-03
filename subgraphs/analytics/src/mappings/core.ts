@@ -762,21 +762,34 @@ export function handlePlugin(event: PluginEvent): void {
     plugin.collectedFeesToken0 = ZERO_BD
     plugin.collectedFeesToken1 = ZERO_BD
     plugin.collectedFeesUSD = ZERO_BD
-
-    let contract = PluginABI.bind(event.params.newPluginAddress)
-    let modulesCall = contract.try_getActiveModuleNames()
-    if (!modulesCall.reverted) {
-      let res = modulesCall.value
-      plugin.activeModules = res
-    }
-    else {
-      plugin.activeModules = ["None"]
-    } 
   }
 
+  // Re-read on every Plugin event, so setting the same plugin again refreshes the modules
+  plugin.activeModules = readActiveModules(event.params.newPluginAddress)
   plugin.save()
   pool.plugin = plugin.id
   pool.save()
+}
+
+// Beacon plugins always list this module, it only gates trades once a registry is set
+const PERMISSIONED_POOL_MODULE = 'Permissioned Pool Plugin'
+
+function readActiveModules(pluginAddress: Address): string[] {
+  let contract = PluginABI.bind(pluginAddress)
+  let modulesCall = contract.try_getActiveModuleNames()
+  if (modulesCall.reverted) return ['None']
+
+  // Reverts on plugins without the permissioned pool module
+  let registryCall = contract.try_getAllowlistCheckerRegistry()
+  let kycOn = !registryCall.reverted && !registryCall.value.equals(Address.zero())
+
+  let modules = modulesCall.value
+  let result: string[] = []
+  for (let i = 0; i < modules.length; i++) {
+    if (modules[i] == PERMISSIONED_POOL_MODULE && !kycOn) continue
+    result.push(modules[i])
+  }
+  return result
 }
 
 export function handlePluginConfig(event: PluginConfig): void {
