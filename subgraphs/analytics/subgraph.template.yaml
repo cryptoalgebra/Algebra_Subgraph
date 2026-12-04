@@ -5,7 +5,7 @@ schema:
 features:
   - grafting
 graft:
-  base: QmV3tDcG4b5qy6w3DukrGyKXWRXWwEUNPEs1Bsx7JeP8ad
+  base: QmWhs9onKHhegMpvai6FhZkS84VmuxdKZ5iUdHozAXnmyQ
   block: 26556073
 dataSources:
   - kind: ethereum/contract
