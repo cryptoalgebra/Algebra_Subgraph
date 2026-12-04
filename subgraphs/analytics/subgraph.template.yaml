@@ -2,6 +2,11 @@ specVersion: 0.0.4
 description: Algebra is a decentralized protocol for automated token exchange on {{NETWORK_NAME}}.
 schema:
   file: ./schema.graphql
+features:
+  - grafting
+graft:
+  base: QmV3tDcG4b5qy6w3DukrGyKXWRXWwEUNPEs1Bsx7JeP8ad
+  block: 26556073
 dataSources:
   - kind: ethereum/contract
     name: Factory
@@ -152,3 +157,21 @@ templates:
           handler: handleCommunityFeeReceiver
         - event: AlgebraFeeReceiver(address)
           handler: handleAlgebraFeeReceiver
+  - kind: ethereum/contract
+    name: AlgebraPlugin
+    network: {{NETWORK}}
+    source:
+      abi: Plugin
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/mappings/plugin.ts
+      entities:
+        - Plugin
+      abis:
+        - name: Plugin
+          file: ../../abis/plugin.json
+      eventHandlers:
+        - event: AllowlistCheckerRegistryUpdated(address)
+          handler: handleAllowlistCheckerRegistryUpdated
