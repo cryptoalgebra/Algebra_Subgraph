@@ -16,7 +16,7 @@ import {
   AlgebraCommunityVault 
 } from '../types/schema'
 import { PluginConfig} from '../types/Factory/Pool'
-import { Plugin as PluginABI } from '../types/templates/Pool/Plugin'
+import { readActiveModules } from '../utils/plugin'
 import { BigDecimal, BigInt, Address} from '@graphprotocol/graph-ts'
 import {
   Burn as BurnEvent,
@@ -46,7 +46,7 @@ import {
   updateFeeHourData
 } from '../utils/intervalUpdates'
 import { createTick } from '../utils/tick'
-import { CommunityVault as CommunityVaultTemplate } from '../types/templates'
+import { CommunityVault as CommunityVaultTemplate, AlgebraPlugin as AlgebraPluginTemplate } from '../types/templates'
 import { AlgebraCommunityVault as AlgebraCommunityVaultContract } from '../types/templates/CommunityVault/AlgebraCommunityVault'
 
 const COMMUNITY_FEE_DENOMINATOR = BigDecimal.fromString('1000')
@@ -764,32 +764,15 @@ export function handlePlugin(event: PluginEvent): void {
     plugin.collectedFeesUSD = ZERO_BD
   }
 
+  // Tracks KYC switches, they change modules without a Plugin event.
+  // Created on every Plugin event, plugins grafted from the base have no such data source
+  AlgebraPluginTemplate.create(event.params.newPluginAddress)
+
   // Re-read on every Plugin event, so setting the same plugin again refreshes the modules
   plugin.activeModules = readActiveModules(event.params.newPluginAddress)
   plugin.save()
   pool.plugin = plugin.id
   pool.save()
-}
-
-// Beacon plugins always list this module, it only gates trades once a registry is set
-const PERMISSIONED_POOL_MODULE = 'Permissioned Pool Plugin'
-
-function readActiveModules(pluginAddress: Address): string[] {
-  let contract = PluginABI.bind(pluginAddress)
-  let modulesCall = contract.try_getActiveModuleNames()
-  if (modulesCall.reverted) return ['None']
-
-  // Reverts on plugins without the permissioned pool module
-  let registryCall = contract.try_getAllowlistCheckerRegistry()
-  let kycOn = !registryCall.reverted && !registryCall.value.equals(Address.zero())
-
-  let modules = modulesCall.value
-  let result: string[] = []
-  for (let i = 0; i < modules.length; i++) {
-    if (modules[i] == PERMISSIONED_POOL_MODULE && !kycOn) continue
-    result.push(modules[i])
-  }
-  return result
 }
 
 export function handlePluginConfig(event: PluginConfig): void {

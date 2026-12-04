@@ -460,6 +460,19 @@
       "type": "function"
     },
     {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
+          "internalType": "address",
+          "name": "allowlistCheckerRegistry",
+          "type": "address"
+        }
+      ],
+      "name": "AllowlistCheckerRegistryUpdated",
+      "type": "event"
+    },
+    {
       "inputs": [
         {
           "internalType": "uint256",
