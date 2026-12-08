@@ -31,4 +31,4 @@ export const ETERNAL_FARMING_ADDRESS = '0x83D4a9Ea77a4dbA073cD90b30410Ac9F95F93E
 
 // Addresses for limit order subgraph
 // Limit order contract
-export const LIMIT_ORDER_ADDRESS = '0x82bd4aB73212e3447FEdF23dcc7922f70367A409'
+export const LIMIT_ORDER_ADDRESS = '0x1164B8A54e1b526A35330CbC062D3800f005bd23'
