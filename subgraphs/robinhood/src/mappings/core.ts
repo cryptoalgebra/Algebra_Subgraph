@@ -34,11 +34,8 @@ import { ONE_BI, ZERO_BD, ZERO_BI, FEE_DENOMINATOR, ZERO_ADDRESS } from '../util
 import { FACTORY_ADDRESS, STABLE_TOKEN_POOL } from '../utils/chain'
 import { findEthPerToken, getEthPriceInUSD, getTrackedAmountUSD, priceToTokenPrices } from '../utils/pricing'
 import {
-  updatePoolDayData,
   updatePoolHourData,
-  updateTokenDayData,
   updateTokenHourData,
-  updateAlgebraDayData,
   updateAlgebraHourData
 } from '../utils/intervalUpdates'
 import { createTick } from '../utils/tick'
@@ -69,7 +66,6 @@ export function handleInitialize(event: Initialize): void {
   bundle.maticPriceUSD = getEthPriceInUSD()
   bundle.save()
 
-  updatePoolDayData(event)
   updatePoolHourData(event)
 
   token0.derivedMatic = findEthPerToken(token0 as Token)
@@ -159,11 +155,7 @@ export function handleMint(event: MintEvent): void {
   lowerTick.save()
   upperTick.save()
 
-  updateAlgebraDayData(event)
-  updatePoolDayData(event)
   updatePoolHourData(event)
-  updateTokenDayData(token0 as Token, event)
-  updateTokenDayData(token1 as Token, event)
   updateTokenHourData(token0 as Token, event)
   updateTokenHourData(token1 as Token, event)
 }
@@ -266,11 +258,7 @@ export function handleBurn(event: BurnEvent): void {
   pool.save()
   factory.save()
 
-  updateAlgebraDayData(event)
-  updatePoolDayData(event)
   updatePoolHourData(event)
-  updateTokenDayData(token0 as Token, event)
-  updateTokenDayData(token1 as Token, event)
   updateTokenHourData(token0 as Token, event)
   updateTokenHourData(token1 as Token, event)
 }
@@ -444,40 +432,24 @@ export function handleSwap(event: SwapEvent): void {
   swap.save()
   pushPoolTx('Swap', pool.id, 's', swapId, SWAP_RING_SIZE)
 
-  // interval data
-  let algebraDayData = updateAlgebraDayData(event)
+  // interval data — tip-focused hour ring only (no unbounded day writes)
   let algebraHourData = updateAlgebraHourData(event)
-  let poolDayData = updatePoolDayData(event)
   let poolHourData = updatePoolHourData(event)
-  let token0DayData = updateTokenDayData(token0 as Token, event)
-  let token1DayData = updateTokenDayData(token1 as Token, event)
   let token0HourData = updateTokenHourData(token0 as Token, event)
   let token1HourData = updateTokenHourData(token1 as Token, event)
 
   if (amount0.lt(ZERO_BD)) {
     pool.feesToken1 = pool.feesToken1.plus(amount1.times(swapFee).div(FEE_DENOMINATOR))
-    poolDayData.feesToken1 = poolDayData.feesToken1.plus(amount1.times(swapFee).div(FEE_DENOMINATOR))
   }
 
   if (amount1.lt(ZERO_BD)) {
     pool.feesToken0 = pool.feesToken0.plus(amount0.times(swapFee).div(FEE_DENOMINATOR))
-    poolDayData.feesToken0 = poolDayData.feesToken0.plus(amount0.times(swapFee).div(FEE_DENOMINATOR))
   }
 
-  // update volume metrics
-  algebraDayData.volumeMatic = algebraDayData.volumeMatic.plus(amountTotalMaticTracked)
-  algebraDayData.volumeUSD = algebraDayData.volumeUSD.plus(amountTotalUSDTracked)
-  algebraDayData.feesUSD = algebraDayData.feesUSD.plus(feesUSD)
-
+  // update volume metrics on hour ring only
   algebraHourData.volumeMatic = algebraHourData.volumeMatic.plus(amountTotalMaticTracked)
   algebraHourData.volumeUSD = algebraHourData.volumeUSD.plus(amountTotalUSDTracked)
   algebraHourData.feesUSD = algebraHourData.feesUSD.plus(feesUSD)
-
-  poolDayData.volumeUSD = poolDayData.volumeUSD.plus(amountTotalUSDTracked)
-  poolDayData.untrackedVolumeUSD = poolDayData.untrackedVolumeUSD.plus(amountTotalUSDUntracked)
-  poolDayData.volumeToken0 = poolDayData.volumeToken0.plus(amount0Abs)
-  poolDayData.volumeToken1 = poolDayData.volumeToken1.plus(amount1Abs)
-  poolDayData.feesUSD = poolDayData.feesUSD.plus(feesUSD)
 
   poolHourData.untrackedVolumeUSD = poolHourData.untrackedVolumeUSD.plus(amountTotalUSDUntracked)
   poolHourData.volumeUSD = poolHourData.volumeUSD.plus(amountTotalUSDTracked)
@@ -485,34 +457,20 @@ export function handleSwap(event: SwapEvent): void {
   poolHourData.volumeToken1 = poolHourData.volumeToken1.plus(amount1Abs)
   poolHourData.feesUSD = poolHourData.feesUSD.plus(feesUSD)
 
-  token0DayData.volume = token0DayData.volume.plus(amount0Abs)
-  token0DayData.volumeUSD = token0DayData.volumeUSD.plus(amountTotalUSDTracked)
-  token0DayData.untrackedVolumeUSD = token0DayData.untrackedVolumeUSD.plus(amountTotalUSDTracked)
-  token0DayData.feesUSD = token0DayData.feesUSD.plus(feesUSD)
-
   token0HourData.volume = token0HourData.volume.plus(amount0Abs)
   token0HourData.volumeUSD = token0HourData.volumeUSD.plus(amountTotalUSDTracked)
   token0HourData.untrackedVolumeUSD = token0HourData.untrackedVolumeUSD.plus(amountTotalUSDTracked)
   token0HourData.feesUSD = token0HourData.feesUSD.plus(feesUSD)
-
-  token1DayData.volume = token1DayData.volume.plus(amount1Abs)
-  token1DayData.volumeUSD = token1DayData.volumeUSD.plus(amountTotalUSDTracked)
-  token1DayData.untrackedVolumeUSD = token1DayData.untrackedVolumeUSD.plus(amountTotalUSDTracked)
-  token1DayData.feesUSD = token1DayData.feesUSD.plus(feesUSD)
 
   token1HourData.volume = token1HourData.volume.plus(amount1Abs)
   token1HourData.volumeUSD = token1HourData.volumeUSD.plus(amountTotalUSDTracked)
   token1HourData.untrackedVolumeUSD = token1HourData.untrackedVolumeUSD.plus(amountTotalUSDTracked)
   token1HourData.feesUSD = token1HourData.feesUSD.plus(feesUSD)
 
-  token0DayData.save()
-  token1DayData.save()
-  algebraDayData.save()
   algebraHourData.save()
   token0HourData.save()
   token1HourData.save()
   poolHourData.save()
-  poolDayData.save()
   factory.save()
   pool.save()
   token0.save()

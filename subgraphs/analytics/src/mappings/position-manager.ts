@@ -6,47 +6,49 @@ import {
   Transfer,
   NonfungiblePositionManager
 } from '../types/NonfungiblePositionManager/NonfungiblePositionManager'
-import { Pool, Position, PositionSnapshot, PositionTransferCache, Token, Mint} from '../types/schema'
-import { ZERO_BD, ZERO_BI} from '../utils/constants'
-import { BigInt, ethereum } from '@graphprotocol/graph-ts'
-import { convertTokenToDecimal, loadTransaction } from '../utils'
+import { Deposit, Pool, Position, PositionTransferCache, Token } from '../types/schema'
+import { ZERO_ADDRESS, ZERO_BD, ZERO_BI } from '../utils/constants'
+import { Address, BigInt, Bytes, ethereum, store } from '@graphprotocol/graph-ts'
+import { convertTokenToDecimal } from '../utils'
 
-
-
-function getPosition(tokenId: BigInt): Position | null {
-  let position = Position.load(tokenId.toString())
-  return position
+function resolveOwner(contract: NonfungiblePositionManager, tokenId: BigInt): Bytes {
+  let ownerCall = contract.try_ownerOf(tokenId)
+  if (!ownerCall.reverted) {
+    return ownerCall.value
+  }
+  let transferCache = PositionTransferCache.load('1')
+  if (transferCache !== null) {
+    return transferCache.owner
+  }
+  return Address.fromHexString(ZERO_ADDRESS)
 }
 
-function createPositionIfNeccessary(event: ethereum.Event, tokenId: BigInt, poolAddress: string): Position{
-  let position = Position.load(tokenId.toString())
-  if (position === null ) {
-    let transferCache = PositionTransferCache.load('1')!
+function getOrCreatePosition(event: ethereum.Event, tokenId: BigInt, poolAddress: string): Position | null {
+  let id = tokenId.toString()
+  let position = Position.load(id)
+  if (position === null) {
+    let pool = Pool.load(poolAddress)
+    if (pool === null) {
+      return null
+    }
 
-    position = new Position(tokenId.toString())
-    position.owner = transferCache.owner
+    let contract = NonfungiblePositionManager.bind(event.address)
+    position = new Position(id)
+    position.owner = resolveOwner(contract, tokenId)
     position.pool = poolAddress
-    let pool = Pool.load(poolAddress)!
     position.token0 = pool.token0
     position.token1 = pool.token1
-    let transaction = loadTransaction(event)
 
-    let mint = Mint.load(transaction.id.toString() + '#' + (pool.lastMintIndex).toString())
-    if(mint !== null) {
-      position.tickLower = position.pool.concat('#').concat(mint.tickLower.toString())
-      position.tickUpper = position.pool.concat('#').concat(mint.tickUpper.toString())
+    let positionCall = contract.try_positions(tokenId)
+    if (!positionCall.reverted) {
+      let positionResult = positionCall.value
+      position.tickLower = position.pool.concat('#').concat(positionResult.value5.toString())
+      position.tickUpper = position.pool.concat('#').concat(positionResult.value6.toString())
     } else {
-      let contract = NonfungiblePositionManager.bind(event.address)
-      let positionCall = contract.try_positions(tokenId)
-
-      // the following call reverts in situations where the position is minted
-      // and deleted in the same block 
-      if (!positionCall.reverted) {
-        let positionResult = positionCall.value
-        position.tickLower = position.pool.concat('#').concat(positionResult.value5.toString())
-        position.tickUpper = position.pool.concat('#').concat(positionResult.value6.toString())
-      }
+      position.tickLower = position.pool.concat('#0')
+      position.tickUpper = position.pool.concat('#0')
     }
+
     position.liquidity = ZERO_BI
     position.depositedToken0 = ZERO_BD
     position.depositedToken1 = ZERO_BD
@@ -56,87 +58,80 @@ function createPositionIfNeccessary(event: ethereum.Event, tokenId: BigInt, pool
     position.collectedToken1 = ZERO_BD
     position.collectedFeesToken0 = ZERO_BD
     position.collectedFeesToken1 = ZERO_BD
-    position.transaction = transaction.id
-
+    position.transaction = event.transaction.hash
   }
   return position
 }
 
-function savePositionSnapshot(position: Position, event: ethereum.Event): void {
-  
-  let positionSnapshot = new PositionSnapshot(position.id.concat('#').concat(event.block.number.toString()))
-  positionSnapshot.owner = position.owner
-  positionSnapshot.pool = position.pool
-  positionSnapshot.position = position.id
-  positionSnapshot.blockNumber = event.block.number
-  positionSnapshot.timestamp = event.block.timestamp
-  positionSnapshot.liquidity = position.liquidity
-  positionSnapshot.depositedToken0 = position.depositedToken0
-  positionSnapshot.depositedToken1 = position.depositedToken1
-  positionSnapshot.withdrawnToken0 = position.withdrawnToken0
-  positionSnapshot.withdrawnToken1 = position.withdrawnToken1
-  positionSnapshot.collectedFeesToken0 = position.collectedFeesToken0
-  positionSnapshot.collectedFeesToken1 = position.collectedFeesToken1
-  positionSnapshot.transaction = loadTransaction(event).id
-
-
-  positionSnapshot.save()
-}
-
 export function handleIncreaseLiquidity(event: IncreaseLiquidity): void {
+  let id = event.params.tokenId.toString()
+  let poolAddress = event.params.pool.toHexString()
 
-  let position = createPositionIfNeccessary(event, event.params.tokenId, event.params.pool.toHexString())
+  let position = getOrCreatePosition(event, event.params.tokenId, poolAddress)
+  let owner: Bytes = Address.fromHexString(ZERO_ADDRESS)
 
-  // position was not able to be fetched
-  if (position == null) {
-    return
+  if (position !== null) {
+    owner = position.owner
+    let token0 = Token.load(position.token0)
+    let token1 = Token.load(position.token1)
+
+    let amount0 = convertTokenToDecimal(event.params.amount0, token0!.decimals)
+    let amount1 = convertTokenToDecimal(event.params.amount1, token1!.decimals)
+
+    position.liquidity = position.liquidity.plus(event.params.actualLiquidity)
+    position.depositedToken0 = position.depositedToken0.plus(amount0)
+    position.depositedToken1 = position.depositedToken1.plus(amount1)
+    position.save()
+  } else {
+    let contract = NonfungiblePositionManager.bind(event.address)
+    owner = resolveOwner(contract, event.params.tokenId)
   }
 
-  let token0 = Token.load(position.token0)
-  let token1 = Token.load(position.token1)
-
-  let amount0 = convertTokenToDecimal(event.params.amount0, token0!.decimals)
-  let amount1 = convertTokenToDecimal(event.params.amount1, token1!.decimals)
-
-  position.liquidity = position.liquidity.plus(event.params.actualLiquidity)
-  position.depositedToken0 = position.depositedToken0.plus(amount0)
-  position.depositedToken1 = position.depositedToken1.plus(amount1)
-
-  position.save()
-
-  savePositionSnapshot(position, event)
-  
+  // Keep merged farming Deposit in sync
+  let deposit = Deposit.load(id)
+  if (deposit === null) {
+    deposit = new Deposit(id)
+    deposit.owner = owner
+    deposit.pool = event.params.pool
+    deposit.liquidity = ZERO_BI
+  }
+  deposit.liquidity = deposit.liquidity.plus(event.params.actualLiquidity)
+  deposit.save()
 }
 
 export function handleDecreaseLiquidity(event: DecreaseLiquidity): void {
-  let position = getPosition(event.params.tokenId)
+  let id = event.params.tokenId.toString()
+  let position = Position.load(id)
 
-  // position was not able to be fetched
-  if (position == null) {
-    return
+  if (position !== null) {
+    position.liquidity = position.liquidity.minus(event.params.liquidity)
+    if (position.liquidity.le(ZERO_BI)) {
+      store.remove('Position', id)
+    } else {
+      let token0 = Token.load(position.token0)
+      let token1 = Token.load(position.token1)
+      let amount0 = convertTokenToDecimal(event.params.amount0, token0!.decimals)
+      let amount1 = convertTokenToDecimal(event.params.amount1, token1!.decimals)
+      position.withdrawnToken0 = position.withdrawnToken0.plus(amount0)
+      position.withdrawnToken1 = position.withdrawnToken1.plus(amount1)
+      position.save()
+    }
   }
 
-  let token0 = Token.load(position.token0)
-  let token1 = Token.load(position.token1)
-
-  let amount0 = convertTokenToDecimal(event.params.amount0, token0!.decimals)
-  let amount1 = convertTokenToDecimal(event.params.amount1, token1!.decimals)
-
-  position.liquidity = position.liquidity.minus(event.params.liquidity)
-  position.withdrawnToken0 = position.withdrawnToken0.plus(amount0)
-  position.withdrawnToken1 = position.withdrawnToken1.plus(amount1)
-
-  position.save()
-
-  savePositionSnapshot(position, event)
+  let deposit = Deposit.load(id)
+  if (deposit !== null) {
+    deposit.liquidity = deposit.liquidity.minus(event.params.liquidity)
+    if (deposit.liquidity.le(ZERO_BI) && deposit.eternalFarming === null) {
+      store.remove('Deposit', id)
+    } else {
+      deposit.save()
+    }
+  }
 }
 
-
 export function handleCollect(event: Collect): void {
-  let position = getPosition(event.params.tokenId)
-
-  // position was not able to be fetched
-  if (position == null) {
+  let position = Position.load(event.params.tokenId.toString())
+  if (position === null) {
     return
   }
 
@@ -145,32 +140,33 @@ export function handleCollect(event: Collect): void {
 
   let amount0 = convertTokenToDecimal(event.params.amount0, token0!.decimals)
   let amount1 = convertTokenToDecimal(event.params.amount1, token1!.decimals)
-  
+
   position.collectedToken0 = position.collectedToken0.plus(amount0)
   position.collectedToken1 = position.collectedToken1.plus(amount1)
-
   position.collectedFeesToken0 = position.collectedToken0.minus(position.withdrawnToken0)
   position.collectedFeesToken1 = position.collectedToken1.minus(position.withdrawnToken1)
-
   position.save()
-
-  savePositionSnapshot(position, event)
 }
 
 export function handleTransfer(event: Transfer): void {
-  let position = getPosition(event.params.tokenId)
-
-  let transferCache = PositionTransferCache.load('1')!
+  let transferCache = PositionTransferCache.load('1')
+  if (transferCache === null) {
+    transferCache = new PositionTransferCache('1')
+  }
   transferCache.owner = event.params.to
   transferCache.save()
 
-  // position was not able to be fetched
-  if (position == null) {
-    return
+  let id = event.params.tokenId.toString()
+
+  let position = Position.load(id)
+  if (position !== null) {
+    position.owner = event.params.to
+    position.save()
   }
 
-  position.owner = event.params.to
-  position.save()
-
-  savePositionSnapshot(position, event)
+  let deposit = Deposit.load(id)
+  if (deposit !== null) {
+    deposit.owner = event.params.to
+    deposit.save()
+  }
 }

@@ -1,0 +1,513 @@
+type Factory @entity(immutable: false) {
+  # factory address
+  id: ID!
+  # amount of pools created
+  poolCount: BigInt!
+  # amount of transactions all time
+  txCount: BigInt!
+  # total volume all time in derived USD
+  totalVolumeUSD: BigDecimal!
+  # total volume all time in derived Matic
+  totalVolumeMatic: BigDecimal!
+  # total swap fees all time in USD
+  totalFeesUSD: BigDecimal!
+  # total swap fees all time in Matic
+  totalFeesMatic: BigDecimal!
+  # all volume even through less reliable USD values
+  untrackedVolumeUSD: BigDecimal!
+  # TVL derived in USD
+  totalValueLockedUSD: BigDecimal!
+  # default community fee percentage for pools
+  defaultCommunityFee: BigInt!
+  # total community fees collected in USD
+  totalCommunityFeesUSD: BigDecimal!
+  # total community fees collected in Matic
+  totalCommunityFeesMatic: BigDecimal!
+  # total Algebra protocol fees in USD (share of community fees)
+  totalAlgebraFeesUSD: BigDecimal!
+  # TVL derived in Matic
+  totalValueLockedMatic: BigDecimal!
+  # TVL derived in USD untracked
+  totalValueLockedUSDUntracked: BigDecimal!
+  # TVL derived in Matic untracked
+  totalValueLockedMaticUntracked: BigDecimal!
+  # current owner of the factory
+  owner: ID!
+}
+
+# stores for USD calculations
+type Bundle @entity(immutable: false) {
+  id: ID!
+  # price of Matic (HYPE) in usd
+  maticPriceUSD: BigDecimal!
+}
+
+type Token @entity(immutable: false) {
+  # token address
+  id: ID!
+  # token symbol
+  symbol: String!
+  # token name
+  name: String!
+  # token decimals
+  decimals: BigInt!
+  # token total supply
+  totalSupply: BigInt!
+  # volume in token units
+  volume: BigDecimal!
+  # volume in derived USD
+  volumeUSD: BigDecimal!
+  # volume in USD even on pools with less reliable USD values
+  untrackedVolumeUSD: BigDecimal!
+  # fees in USD
+  feesUSD: BigDecimal!
+  # transactions across all pools that include this token
+  txCount: BigInt!
+  # number of pools containing this token
+  poolCount: BigInt!
+  # liquidity across all pools in token units
+  totalValueLocked: BigDecimal!
+  # liquidity across all pools in derived USD
+  totalValueLockedUSD: BigDecimal!
+  # TVL derived in USD untracked
+  totalValueLockedUSDUntracked: BigDecimal!
+  # derived price in Matic
+  derivedMatic: BigDecimal!
+  # pools token is in that are white listed for USD pricing
+  whitelistPools: [Pool!]!
+  # derived fields (day series moved off-subgraph under Option B tip handlers)
+  tokenHourData: [TokenHourData!]! @derivedFrom(field: "token")
+}
+
+type Pool @entity(immutable: false) {
+  # pool address
+  id: ID!
+  # creation
+  createdAtTimestamp: BigInt!
+  # block pool was created at
+  createdAtBlockNumber: BigInt!
+  # token0
+  token0: Token!
+  # token1
+  token1: Token!
+  # plugin deployer, zero address for base pools
+  deployer: Bytes!
+  # plugin of pool
+  plugin: Plugin
+  # plugin config
+  pluginConfig: Int!
+  # fee amount
+  fee: BigInt!
+  # last override fee
+  overrideFee: BigInt!
+  # plugin fee from the most recent SwapFee event for this pool
+  swapPluginFee: BigInt!
+  # plugin fee from the most recent BurnFee event for this pool
+  burnPluginFee: BigInt!
+  # community fee percentage
+  communityFee: BigInt!
+  # community vault address
+  communityVault: Bytes!
+  # in range liquidity
+  liquidity: BigInt!
+  # current price tracker
+  sqrtPrice: BigInt!
+  # token0 per token1
+  token0Price: BigDecimal!
+  # token1 per token0
+  token1Price: BigDecimal!
+  # current tick
+  tick: BigInt!
+  # current observation index
+  observationIndex: BigInt!
+  # all time token0 swapped
+  volumeToken0: BigDecimal!
+  # all time token1 swapped
+  volumeToken1: BigDecimal!
+  # all time USD swapped
+  volumeUSD: BigDecimal!
+  # all time USD swapped, unfiltered for unreliable USD pools
+  untrackedVolumeUSD: BigDecimal!
+  # fees in USD
+  feesUSD: BigDecimal!
+  # tick spacing
+  tickSpacing: BigInt!
+  # untracked fees in USD
+  untrackedFeesUSD: BigDecimal!
+  # all time number of transactions
+  txCount: BigInt!
+  # all time fees collected token0
+  collectedFeesToken0: BigDecimal!
+  # all time fees collected token1
+  collectedFeesToken1: BigDecimal!
+  # all time fees collected derived USD
+  collectedFeesUSD: BigDecimal!
+  # all time community fees collected in token0
+  communityFeesToken0: BigDecimal!
+  # all time community fees collected in token1
+  communityFeesToken1: BigDecimal!
+  # all time community fees collected in USD
+  communityFeesUSD: BigDecimal!
+  # all time Algebra protocol fees in USD (share of community fees)
+  algebraFeesUSD: BigDecimal!
+  # last mint index for tracking mint operations
+  lastMintIndex: BigInt!
+  # total token 0 across all ticks
+  totalValueLockedToken0: BigDecimal!
+  # total token 1 across all ticks
+  totalValueLockedToken1: BigDecimal!
+  # fees collected in token0
+  feesToken0: BigDecimal!
+  # fees collected in token1
+  feesToken1: BigDecimal!
+  # tvl derived Matic
+  totalValueLockedMatic: BigDecimal!
+  # tvl USD
+  totalValueLockedUSD: BigDecimal!
+  # TVL derived in USD untracked
+  totalValueLockedUSDUntracked: BigDecimal!
+  # Fields used to help derived relationship
+  liquidityProviderCount: BigInt!
+  # hourly snapshots of pool data (rolling 35-day ring buffer)
+  poolHourData: [PoolHourData!]! @derivedFrom(field: "pool")
+  # active ticks (pruned when liquidityGross == 0)
+  ticks: [Tick!]! @derivedFrom(field: "pool")
+}
+
+type Tick @entity(immutable: false) {
+  # format: <pool address>#<tick index>
+  id: ID!
+  # pool address
+  poolAddress: String
+  # tick index
+  tickIdx: BigInt!
+  # pointer to pool
+  pool: Pool!
+  # total liquidity pool has as tick lower or upper
+  liquidityGross: BigInt!
+  # how much liquidity changes when tick crossed
+  liquidityNet: BigInt!
+  # calculated price of token0 of tick within this pool - constant
+  price0: BigDecimal!
+  # calculated price of token1 of tick within this pool - constant
+  price1: BigDecimal!
+  # lifetime volume of token0 with this tick in range
+  volumeToken0: BigDecimal!
+  # lifetime volume of token1 with this tick in range
+  volumeToken1: BigDecimal!
+  # lifetime volume in derived USD with this tick in range
+  volumeUSD: BigDecimal!
+  # lifetime volume in untracked USD with this tick in range
+  untrackedVolumeUSD: BigDecimal!
+  # fees in USD
+  feesUSD: BigDecimal!
+  # all time collected fees in token0
+  collectedFeesToken0: BigDecimal!
+  # all time collected fees in token1
+  collectedFeesToken1: BigDecimal!
+  # all time collected fees in USD
+  collectedFeesUSD: BigDecimal!
+  # created time
+  createdAtTimestamp: BigInt!
+  # created block
+  createdAtBlockNumber: BigInt!
+  # Fields used to help derived relationship
+  liquidityProviderCount: BigInt!
+}
+
+type Position @entity(immutable: false) {
+  # Positions created through NonfungiblePositionManager (pruned when liquidity == 0)
+  # NFT token id
+  id: ID!
+  # owner of the NFT
+  owner: Bytes!
+  # pool position is within
+  pool: Pool!
+  # allow indexing by tokens
+  token0: Token!
+  # allow indexing by tokens
+  token1: Token!
+  # lower tick of the position
+  tickLower: Tick!
+  # upper tick of the position
+  tickUpper: Tick!
+  # total position liquidity
+  liquidity: BigInt!
+  # amount of token 0 ever deposited to position
+  depositedToken0: BigDecimal!
+  # amount of token 1 ever deposited to position
+  depositedToken1: BigDecimal!
+  # amount of token 0 ever withdrawn from position (without fees)
+  withdrawnToken0: BigDecimal!
+  # amount of token 1 ever withdrawn from position (without fees)
+  withdrawnToken1: BigDecimal!
+  # all time collected token0 (withdrawnToken0 + collectedFeesToken0)
+  collectedToken0: BigDecimal!
+  # all time collected token1 (withdrawnToken1 + collectedFeesToken1)
+  collectedToken1: BigDecimal!
+  # all time collected fees in token0
+  collectedFeesToken0: BigDecimal!
+  # all time collected fees in token1
+  collectedFeesToken1: BigDecimal!
+  # tx hash in which the position was initialized
+  transaction: Bytes!
+}
+
+# Bounded rolling recent transactions per pool (evicted via PoolTxRing)
+type Swap @entity(immutable: false) {
+  # transaction hash + "#" + logIndex
+  id: ID!
+  # timestamp of transaction
+  timestamp: BigInt!
+  # block number of transaction
+  blockNumber: BigInt!
+  # log index within block
+  logIndex: BigInt!
+  # pointer to pool
+  pool: Pool!
+  # the EOA that initiated the txn
+  origin: Bytes!
+  # delta of token0 swapped
+  amount0: BigDecimal!
+  # delta of token1 swapped
+  amount1: BigDecimal!
+  # derived amount of tokens sold in USD
+  amountUSD: BigDecimal!
+}
+
+type Mint @entity(immutable: false) {
+  # transaction hash + "#" + logIndex
+  id: ID!
+  # timestamp of transaction
+  timestamp: BigInt!
+  # block number of transaction
+  blockNumber: BigInt!
+  # log index within block
+  logIndex: BigInt!
+  # pointer to pool
+  pool: Pool!
+  # the EOA that initiated the txn
+  origin: Bytes!
+  # amount of liquidity minted
+  amount: BigInt!
+  # amount of token 0 minted
+  amount0: BigDecimal!
+  # amount of token 1 minted
+  amount1: BigDecimal!
+  # derived amount based on available prices of tokens
+  amountUSD: BigDecimal!
+  # lower tick of the position
+  tickLower: BigInt!
+  # upper tick of the position
+  tickUpper: BigInt!
+}
+
+type Burn @entity(immutable: false) {
+  # transaction hash + "#" + logIndex
+  id: ID!
+  # timestamp of transaction
+  timestamp: BigInt!
+  # block number of transaction
+  blockNumber: BigInt!
+  # log index within block
+  logIndex: BigInt!
+  # pointer to pool
+  pool: Pool!
+  # the EOA that initiated the txn
+  origin: Bytes!
+  # amount of liquidity burned
+  amount: BigInt!
+  # amount of token 0 burned
+  amount0: BigDecimal!
+  # amount of token 1 burned
+  amount1: BigDecimal!
+  # derived amount based on available prices of tokens
+  amountUSD: BigDecimal!
+  # lower tick of the position
+  tickLower: BigInt!
+  # upper tick of the position
+  tickUpper: BigInt!
+}
+
+type PoolTxRing @entity(immutable: false) {
+  # <poolId>#s | <poolId>#m | <poolId>#b
+  id: ID!
+  ids: [String!]!
+  cursor: Int!
+}
+
+# Data accumulated and condensed into hour stats for all of Algebra (rolling 35-day ring)
+type AlgebraHourData @entity(immutable: false) {
+  # slot index 0..839
+  id: ID!
+  # timestamp rounded to current hour by dividing by 3600
+  date: Int!
+  # total hour volume in Algebra derived in terms of Matic
+  volumeMatic: BigDecimal!
+  # total hour volume in Algebra derived in terms of USD
+  volumeUSD: BigDecimal!
+  # total hour volume in Algebra derived in terms of USD untracked
+  volumeUSDUntracked: BigDecimal!
+  # fees in USD
+  feesUSD: BigDecimal!
+  # number of hour transactions
+  txCount: BigInt!
+  # tvl in terms of USD
+  tvlUSD: BigDecimal!
+}
+
+# hourly stats tracker for pool (rolling 35-day ring buffer)
+type PoolHourData @entity(immutable: false) {
+  # format: <pool address>-<slot 0..839>
+  id: ID!
+  # unix timestamp for start of hour
+  periodStartUnix: Int!
+  # pointer to pool
+  pool: Pool!
+  # in range liquidity at end of period
+  liquidity: BigInt!
+  # current price tracker at end of period
+  sqrtPrice: BigInt!
+  # price of token0 - derived from sqrtPrice
+  token0Price: BigDecimal!
+  # price of token1 - derived from sqrtPrice
+  token1Price: BigDecimal!
+  # current tick at end of period
+  tick: BigInt
+  # tvl derived in USD at end of period
+  tvlUSD: BigDecimal!
+  # volume in token0
+  volumeToken0: BigDecimal!
+  # volume in token1
+  volumeToken1: BigDecimal!
+  # volume in USD
+  volumeUSD: BigDecimal!
+  # fees in USD
+  feesUSD: BigDecimal!
+  # untracked volume in USD
+  untrackedVolumeUSD: BigDecimal!
+  # number of transactions during period
+  txCount: BigInt!
+  # opening price of token0
+  open: BigDecimal!
+  # high price of token0
+  high: BigDecimal!
+  # low price of token0
+  low: BigDecimal!
+  # close price of token0
+  close: BigDecimal!
+}
+
+# hourly stats tracker for token (rolling 35-day ring buffer)
+type TokenHourData @entity(immutable: false) {
+  # format: <token address>-<slot 0..839>
+  id: ID!
+  # unix timestamp for start of hour
+  periodStartUnix: Int!
+  # pointer to token
+  token: Token!
+  # volume in token units
+  volume: BigDecimal!
+  # volume in derived USD
+  volumeUSD: BigDecimal!
+  # volume in USD even on pools with less reliable USD values
+  untrackedVolumeUSD: BigDecimal!
+  # liquidity across all pools in token units
+  totalValueLocked: BigDecimal!
+  # liquidity across all pools in derived USD
+  totalValueLockedUSD: BigDecimal!
+  # price at end of period in USD
+  priceUSD: BigDecimal!
+  # fees in USD
+  feesUSD: BigDecimal!
+  # opening price USD
+  open: BigDecimal!
+  # high price USD
+  high: BigDecimal!
+  # low price USD
+  low: BigDecimal!
+  # close price USD
+  close: BigDecimal!
+}
+
+type Plugin @entity(immutable: false) {
+  # plugin address
+  id: ID!
+  # pool
+  pool: Pool!
+  # fees collected by plugin in token0
+  collectedFeesToken0: BigDecimal!
+  # fees collected by plugin in token1
+  collectedFeesToken1: BigDecimal!
+  # fees collected by plugin in USD
+  collectedFeesUSD: BigDecimal!
+  activeModules: [String!]!
+}
+
+type AlgebraCommunityVault @entity(immutable: false) {
+  # vault address
+  id: ID!
+  # algebra fee percentage (0-1000, denominator 1000)
+  algebraFee: BigInt!
+  # community fee receiver address
+  communityFeeReceiver: Bytes!
+  # algebra fee receiver address
+  algebraFeeReceiver: Bytes!
+  # pools that use this vault
+  pools: [Pool!]!
+}
+
+type PositionTransferCache @entity(immutable: false) {
+  # unique identifier for position transfer cache
+  id: ID!
+  # new owner after transfer
+  owner: Bytes!
+}
+
+# Merged farming entities (1:1 schema match to farming-prod)
+type EternalFarming @entity(immutable: false) {
+  id: ID!
+  rewardToken: Bytes!
+  bonusRewardToken: Bytes!
+  virtualPool: Bytes!
+  pool: Bytes!
+  nonce: BigInt!
+  reward: BigInt!
+  bonusReward: BigInt!
+  rewardRate: BigInt!
+  bonusRewardRate: BigInt!
+  isDeactivated: Boolean
+  minRangeLength: BigInt!
+}
+
+type Deposit @entity(immutable: false) {
+  id: ID!
+  owner: Bytes!
+  pool: Bytes!
+  eternalFarming: Bytes
+  liquidity: BigInt!
+}
+
+type Reward @entity(immutable: false) {
+  id: ID!
+  rewardAddress: Bytes!
+  amount: BigInt!
+  owner: Bytes!
+}
+
+type FarmingBuffer @entity(immutable: false) {
+  # pool address, or the zero address for the global default buffer
+  id: ID!
+  pool: Bytes!
+  buffer: BigInt!
+}
+
+type RewardsForfeitedEvent @entity(immutable: false) {
+  id: ID!
+  tokenId: BigInt!
+  incentiveId: Bytes!
+  owner: Bytes!
+  reward: BigInt!
+  bonusReward: BigInt!
+  timestamp: BigInt!
+}

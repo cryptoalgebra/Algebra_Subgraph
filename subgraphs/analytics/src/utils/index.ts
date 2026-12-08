@@ -1,6 +1,5 @@
 /* eslint-disable prefer-const */
-import { BigInt, BigDecimal, ethereum } from '@graphprotocol/graph-ts'
-import { Transaction } from '../types/schema'
+import { BigInt, BigDecimal } from '@graphprotocol/graph-ts'
 import { ONE_BI, ZERO_BI, ZERO_BD, ONE_BD } from './constants'
 
 export function exponentToBigDecimal(decimals: BigInt): BigDecimal {
@@ -87,18 +86,4 @@ export function convertTokenToDecimal(tokenAmount: BigInt, exchangeDecimals: Big
 
 export function convertEthToDecimal(matic: BigInt): BigDecimal {
   return matic.toBigDecimal().div(exponentToBigDecimal(18))
-}
-
-export function loadTransaction(event: ethereum.Event): Transaction {
-  let transaction = Transaction.load(event.transaction.hash.toHexString())
-  if (transaction === null) {
-    transaction = new Transaction(event.transaction.hash.toHexString())
-  }
-  transaction.blockNumber = event.block.number
-  transaction.timestamp = event.block.timestamp
-  transaction.gasLimit = event.transaction.gasLimit
-  transaction.gasPrice = event.transaction.gasPrice
-  transaction.index = event.transaction.index
-  transaction.save()
-  return transaction as Transaction
 }

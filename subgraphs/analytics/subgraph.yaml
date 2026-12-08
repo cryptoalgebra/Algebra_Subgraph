@@ -1,5 +1,5 @@
 specVersion: 1.2.0
-description: Kittenswap HyperEVM unified analytics + farming (lean v3.0.1 — event-delta TVL, no getReserves eth_call)
+description: Kittenswap HyperEVM tip-focused analytics + farming (no unbounded day writes; 35d hour ring; event-delta TVL)
 features:
   - grafting
 indexerHints:

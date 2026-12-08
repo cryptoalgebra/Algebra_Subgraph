@@ -1,0 +1,156 @@
+specVersion: 1.2.0
+description: Algebra is a decentralized protocol for automated token exchange on {{NETWORK_NAME}}.
+indexerHints:
+  prune: auto
+schema:
+  file: ./schema.graphql
+dataSources:
+  - kind: ethereum/contract
+    name: Factory
+    network: {{NETWORK}}
+    source:
+      address: '{{FACTORY_ADDRESS}}'
+      abi: Factory
+      startBlock: {{START_BLOCK}}
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/mappings/factory.ts
+      entities:
+        - Pool
+        - Token
+      abis:
+        - name: Factory
+          file: ../../abis/factory.json
+        - name: ERC20
+          file: ../../abis/ERC20.json
+        - name: ERC20SymbolBytes
+          file: ../../abis/ERC20SymbolBytes.json
+        - name: ERC20NameBytes
+          file: ../../abis/ERC20NameBytes.json
+        - name: Pool
+          file: ../../abis/pool.json
+      eventHandlers:
+        - event: Pool(indexed address,indexed address,address)
+          handler: handlePoolCreated
+        - event: CustomPool(indexed address,indexed address,indexed address,address)
+          handler: handleCustomPoolCreated
+        - event: DefaultCommunityFee(uint16)
+          handler: handleNewCommunityFee
+  - kind: ethereum/contract
+    name: NonfungiblePositionManager
+    network: {{NETWORK}}
+    source:
+      address: '{{NONFUNGIBLE_POSITION_MANAGER_ADDRESS}}'
+      abi: NonfungiblePositionManager
+      startBlock: {{START_BLOCK}}
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/mappings/position-manager.ts
+      entities:
+        - Pool
+        - Token
+        - Deposit
+      abis:
+        - name: NonfungiblePositionManager
+          file: ../../abis/NonfungiblePositionManager.json
+        - name: Pool
+          file: ../../abis/pool.json
+        - name: Factory
+          file: ../../abis/factory.json
+        - name: ERC20
+          file: ../../abis/ERC20.json
+      eventHandlers:
+        - event: Collect(indexed uint256,address,uint256,uint256)
+          handler: handleCollect
+        - event: DecreaseLiquidity(indexed uint256,uint128,uint256,uint256)
+          handler: handleDecreaseLiquidity
+        - event: IncreaseLiquidity(indexed uint256,uint128,uint128,uint256,uint256,address)
+          handler: handleIncreaseLiquidity
+        - event: Transfer(indexed address,indexed address,indexed uint256)
+          handler: handleTransfer
+templates:
+  - kind: ethereum/contract
+    name: Pool
+    network: {{NETWORK}}
+    source:
+      abi: Pool
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/mappings/core.ts
+      entities:
+        - Pool
+        - Token
+      abis:
+        - name: Pool
+          file: ../../abis/pool.json
+        - name: Factory
+          file: ../../abis/factory.json
+        - name: ERC20
+          file: ../../abis/ERC20.json
+        - name: Plugin
+          file: ../../abis/plugin.json
+        - name: AlgebraCommunityVault
+          file: ../../abis/AlgebraCommunityVault.json
+      eventHandlers:
+        - event: Initialize(uint160,int24)
+          handler: handleInitialize
+        - event: Swap(indexed address,indexed address,int256,int256,uint160,uint128,int24)
+          handler: handleSwap
+        - event: SwapFee(indexed address,uint24,uint24)
+          handler: handleSwapFee
+        - event: Mint(address,indexed address,indexed int24,indexed int24,uint128,uint256,uint256)
+          handler: handleMint
+        - event: Burn(indexed address,indexed int24,indexed int24,uint128,uint256,uint256)
+          handler: handleBurn
+        - event: BurnFee(indexed address,uint24)
+          handler: handleBurnFee
+        - event: Fee(uint16)
+          handler: handleChangeFee
+        - event: Collect(indexed address,address,indexed int24,indexed int24,uint128,uint128)
+          handler: handleCollect
+        - event: CommunityFee(uint16)
+          handler: handleSetCommunityFee
+        - event: CommunityVault(address)
+          handler: handleSetCommunityVault
+        - event: TickSpacing(int24)
+          handler: handleSetTickSpacing
+        - event: Plugin(address)
+          handler: handlePlugin
+        - event: PluginConfig(uint8)
+          handler: handlePluginConfig
+  - kind: ethereum/contract
+    name: CommunityVault
+    network: {{NETWORK}}
+    source:
+      abi: AlgebraCommunityVault
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/mappings/vault.ts
+      entities:
+        - AlgebraCommunityVault
+        - VaultWithdrawal
+        - Token
+      abis:
+        - name: AlgebraCommunityVault
+          file: ../../abis/AlgebraCommunityVault.json
+        - name: ERC20
+          file: ../../abis/ERC20.json
+      eventHandlers:
+        - event: TokensWithdrawal(indexed address,indexed address,uint256)
+          handler: handleTokensWithdrawal
+        - event: AlgebraTokensWithdrawal(indexed address,indexed address,uint256)
+          handler: handleAlgebraTokensWithdrawal
+        - event: AlgebraFee(uint16)
+          handler: handleAlgebraFee
+        - event: CommunityFeeReceiver(address)
+          handler: handleCommunityFeeReceiver
+        - event: AlgebraFeeReceiver(address)
+          handler: handleAlgebraFeeReceiver

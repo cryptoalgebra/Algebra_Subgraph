@@ -73,8 +73,8 @@ export function handleTokenUnstaked(event: FarmEnded): void {
   
   let entity = Deposit.load(event.params.tokenId.toString());
   
-  if(entity){
-    let eternalFarming = EternalFarming.load(entity.eternalFarming! .toHexString())
+  if(entity && entity.eternalFarming){
+    let eternalFarming = EternalFarming.load(entity.eternalFarming!.toHexString())
 
     if(eternalFarming){
       eternalFarming.reward -= event.params.reward
@@ -161,7 +161,7 @@ export function handleCollect( event: RewardsCollected): void{
   let entity = Deposit.load(event.params.tokenId.toString());
   
   if(entity){
-    let eternalFarmingID = entity.eternalFarming!.toHexString()
+    let eternalFarmingID = event.params.incentiveId.toHexString()
     let eternalFarming = EternalFarming.load(eternalFarmingID)
 
     if(eternalFarming){
