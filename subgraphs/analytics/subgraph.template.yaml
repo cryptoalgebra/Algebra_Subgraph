@@ -1,7 +1,9 @@
 specVersion: 1.2.0
-description: Algebra is a decentralized protocol for automated token exchange on {{NETWORK_NAME}}.
+description: Kittenswap {{NETWORK_NAME}} tip-focused analytics + farming (no unbounded day writes; 35d hour ring; event-delta TVL)
+features:
+  - grafting
 indexerHints:
-  prune: auto
+  prune: 100000
 schema:
   file: ./schema.graphql
 dataSources:
@@ -18,6 +20,8 @@ dataSources:
       language: wasm/assemblyscript
       file: ./src/mappings/factory.ts
       entities:
+        - Factory
+        - Bundle
         - Pool
         - Token
       abis:
@@ -53,7 +57,9 @@ dataSources:
       entities:
         - Pool
         - Token
+        - Position
         - Deposit
+        - PositionTransferCache
       abis:
         - name: NonfungiblePositionManager
           file: ../../abis/NonfungiblePositionManager.json
@@ -70,8 +76,50 @@ dataSources:
           handler: handleDecreaseLiquidity
         - event: IncreaseLiquidity(indexed uint256,uint128,uint128,uint256,uint256,address)
           handler: handleIncreaseLiquidity
+          calls:
+            positions: NonfungiblePositionManager[event.address].positions(event.params.tokenId)
+            ownerOf: NonfungiblePositionManager[event.address].ownerOf(event.params.tokenId)
         - event: Transfer(indexed address,indexed address,indexed uint256)
           handler: handleTransfer
+  - kind: ethereum/contract
+    name: EternalFarming
+    network: {{NETWORK}}
+    source:
+      address: '{{ETERNAL_FARMING_ADDRESS}}'
+      abi: EternalFarming
+      startBlock: {{START_BLOCK}}
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/mappings/eternal-farming.ts
+      entities:
+        - EternalFarming
+        - Deposit
+        - Reward
+        - Position
+      abis:
+        - name: EternalFarming
+          file: ../../abis/EternalFarming.json
+      eventHandlers:
+        - event: EternalFarmingCreated(indexed address,indexed address,indexed address,address,uint256,uint256,uint256,uint24)
+          handler: handleIncentiveCreated
+        - event: RewardClaimed(indexed address,uint256,indexed address,indexed address)
+          handler: handleRewardClaimed
+        - event: FarmEntered(indexed uint256,indexed bytes32,uint128)
+          handler: handleTokenStaked
+        - event: FarmEnded(indexed uint256,indexed bytes32,indexed address,address,address,uint256,uint256)
+          handler: handleTokenUnstaked
+        - event: IncentiveDeactivated(indexed bytes32)
+          handler: handleDeactivate
+        - event: RewardsRatesChanged(uint128,uint128,bytes32)
+          handler: handleRewardsRatesChanged
+        - event: RewardsAdded(uint256,uint256,bytes32)
+          handler: handleRewardsAdded
+        - event: RewardsCollected(uint256,bytes32,uint256,uint256)
+          handler: handleCollect
+        - event: RewardAmountsDecreased(uint256,uint256,bytes32)
+          handler: handleRewardDecreased
 templates:
   - kind: ethereum/contract
     name: Pool
@@ -86,6 +134,12 @@ templates:
       entities:
         - Pool
         - Token
+        - Tick
+        - Swap
+        - Mint
+        - Burn
+        - PoolTxRing
+        - Plugin
       abis:
         - name: Pool
           file: ../../abis/pool.json
@@ -136,18 +190,10 @@ templates:
       file: ./src/mappings/vault.ts
       entities:
         - AlgebraCommunityVault
-        - VaultWithdrawal
-        - Token
       abis:
         - name: AlgebraCommunityVault
           file: ../../abis/AlgebraCommunityVault.json
-        - name: ERC20
-          file: ../../abis/ERC20.json
       eventHandlers:
-        - event: TokensWithdrawal(indexed address,indexed address,uint256)
-          handler: handleTokensWithdrawal
-        - event: AlgebraTokensWithdrawal(indexed address,indexed address,uint256)
-          handler: handleAlgebraTokensWithdrawal
         - event: AlgebraFee(uint16)
           handler: handleAlgebraFee
         - event: CommunityFeeReceiver(address)
