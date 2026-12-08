@@ -1,23 +1,19 @@
 /* eslint-disable prefer-const */
 import {
-  Bundle, 
-  Burn,
-  BurnFeeCache, 
+  Bundle,
   Factory,
-  Mint, 
   Pool,
-  SwapFeeCache, 
-  Swap, 
-  Tick, 
-  PoolPosition, 
-  Plugin, 
-  Token, 
-  PoolFeeData,
-  AlgebraCommunityVault 
+  Tick,
+  Plugin,
+  Token,
+  AlgebraCommunityVault,
+  Swap,
+  Mint,
+  Burn
 } from '../types/schema'
-import { PluginConfig} from '../types/Factory/Pool'
+import { PluginConfig } from '../types/Factory/Pool'
 import { Plugin as PluginABI } from '../types/templates/Pool/Plugin'
-import { BigDecimal, BigInt, Address} from '@graphprotocol/graph-ts'
+import { BigDecimal, BigInt, Address, store } from '@graphprotocol/graph-ts'
 import {
   Burn as BurnEvent,
   Collect,
@@ -32,9 +28,10 @@ import {
   BurnFee,
   SwapFee
 } from '../types/templates/Pool/Pool'
-import { convertTokenToDecimal, loadTransaction, safeDiv } from '../utils'
-import { ONE_BI, ZERO_BD, ZERO_BI, FEE_DENOMINATOR, ZERO_ADDRESS} from '../utils/constants'
-import { FACTORY_ADDRESS } from '../utils/chain'
+import { convertTokenToDecimal, safeDiv } from '../utils'
+import { applyPoolTvlAmounts, effectiveSwapFee } from '../utils/tvl'
+import { ONE_BI, ZERO_BD, ZERO_BI, FEE_DENOMINATOR, ZERO_ADDRESS } from '../utils/constants'
+import { FACTORY_ADDRESS, STABLE_TOKEN_POOL } from '../utils/chain'
 import { findEthPerToken, getEthPriceInUSD, getTrackedAmountUSD, priceToTokenPrices } from '../utils/pricing'
 import {
   updatePoolDayData,
@@ -42,10 +39,10 @@ import {
   updateTokenDayData,
   updateTokenHourData,
   updateAlgebraDayData,
-  updateAlgebraHourData,
-  updateFeeHourData
+  updateAlgebraHourData
 } from '../utils/intervalUpdates'
 import { createTick } from '../utils/tick'
+import { pushPoolTx, SWAP_RING_SIZE, MINT_RING_SIZE, BURN_RING_SIZE } from '../utils/recentTx'
 import { CommunityVault as CommunityVaultTemplate } from '../types/templates'
 import { AlgebraCommunityVault as AlgebraCommunityVaultContract } from '../types/templates/CommunityVault/AlgebraCommunityVault'
 
@@ -61,23 +58,24 @@ export function handleInitialize(event: Initialize): void {
 
   pool.sqrtPrice = event.params.price
   pool.tick = BigInt.fromI32(event.params.tick)
-  pool.save()
-  // update token prices
   let token0 = Token.load(pool.token0)!
   let token1 = Token.load(pool.token1)!
+  let prices = priceToTokenPrices(pool.sqrtPrice, token0 as Token, token1 as Token)
+  pool.token0Price = prices[0]
+  pool.token1Price = prices[1]
+  pool.save()
 
-  // update Matic price now that prices could have changed
   let bundle = Bundle.load('1')!
   bundle.maticPriceUSD = getEthPriceInUSD()
   bundle.save()
+
   updatePoolDayData(event)
   updatePoolHourData(event)
-  // update token prices
+
   token0.derivedMatic = findEthPerToken(token0 as Token)
   token1.derivedMatic = findEthPerToken(token1 as Token)
   token0.save()
   token1.save()
-
 }
 
 export function handleMint(event: MintEvent): void {
@@ -85,7 +83,6 @@ export function handleMint(event: MintEvent): void {
   let poolAddress = event.address.toHexString()
   let pool = Pool.load(poolAddress)!
   let factory = Factory.load(FACTORY_ADDRESS)!
-
 
   let token0 = Token.load(pool.token0)!
   let token1 = Token.load(pool.token1)!
@@ -97,27 +94,12 @@ export function handleMint(event: MintEvent): void {
     .times(token0.derivedMatic.times(bundle.maticPriceUSD))
     .plus(amount1.times(token1.derivedMatic.times(bundle.maticPriceUSD)))
 
-  // reset tvl aggregates until new amounts calculated
-  factory.totalValueLockedMatic = factory.totalValueLockedMatic.minus(pool.totalValueLockedMatic)
-
   // update globals
   factory.txCount = factory.txCount.plus(ONE_BI)
-
-  // update token0 data
   token0.txCount = token0.txCount.plus(ONE_BI)
-  token0.totalValueLocked = token0.totalValueLocked.plus(amount0)
-  token0.totalValueLockedUSD = token0.totalValueLocked.times(token0.derivedMatic.times(bundle.maticPriceUSD))
-
-  // update token1 data
   token1.txCount = token1.txCount.plus(ONE_BI)
-  token1.totalValueLocked = token1.totalValueLocked.plus(amount1)
-  token1.totalValueLockedUSD = token1.totalValueLocked.times(token1.derivedMatic.times(bundle.maticPriceUSD))
-
-  // pool data
   pool.txCount = pool.txCount.plus(ONE_BI)
 
-  // Pools liquidity tracks the currently active liquidity given pools current tick.
-  // We only want to update it on mint if the new position includes the current tick.
   if (
     pool.tick !== null &&
     BigInt.fromI32(event.params.bottomTick).le(pool.tick as BigInt) &&
@@ -125,44 +107,17 @@ export function handleMint(event: MintEvent): void {
   ) {
     pool.liquidity = pool.liquidity.plus(event.params.liquidityAmount)
   }
-  pool.totalValueLockedToken0 = pool.totalValueLockedToken0.plus(amount0)
-  pool.totalValueLockedToken1 = pool.totalValueLockedToken1.plus(amount1)
-  pool.totalValueLockedMatic = pool.totalValueLockedToken0
-    .times(token0.derivedMatic)
-    .plus(pool.totalValueLockedToken1.times(token1.derivedMatic))
-  pool.totalValueLockedUSD = pool.totalValueLockedMatic.times(bundle.maticPriceUSD)
 
-  // reset aggregates with new amounts
-  factory.totalValueLockedMatic = factory.totalValueLockedMatic.plus(pool.totalValueLockedMatic)
-  factory.totalValueLockedUSD = factory.totalValueLockedMatic.times(bundle.maticPriceUSD)
+  applyPoolTvlAmounts(pool, factory, token0, token1, bundle, amount0, amount1)
 
-  let transaction = loadTransaction(event)
-  let mint = new Mint(transaction.id.toString() + '#' + event.logIndex.toString())
-  mint.transaction = transaction.id
-  mint.timestamp = transaction.timestamp
-  mint.pool = pool.id
-  mint.token0 = pool.token0
-  mint.token1 = pool.token1
-  mint.owner = event.params.owner
-  mint.sender = event.params.sender
-  mint.origin = event.transaction.from
-  mint.amount = event.params.liquidityAmount
-  mint.amount0 = amount0
-  mint.amount1 = amount1
-  mint.amountUSD = amountUSD
-  mint.tickLower = BigInt.fromI32(event.params.bottomTick)
-  mint.tickUpper = BigInt.fromI32(event.params.topTick)
-  mint.reserves0 = pool.totalValueLockedToken0
-  mint.reserves1 = pool.totalValueLockedToken1
-  mint.logIndex = event.logIndex
   pool.lastMintIndex = event.logIndex
-  
+
   // tick entities
   let lowerTickIdx = event.params.bottomTick
   let upperTickIdx = event.params.topTick
 
-  let lowerTickId = poolAddress + '#' + BigInt.fromI32(event.params.bottomTick).toString()
-  let upperTickId = poolAddress + '#' + BigInt.fromI32(event.params.topTick).toString()
+  let lowerTickId = poolAddress + '#' + BigInt.fromI32(lowerTickIdx).toString()
+  let upperTickId = poolAddress + '#' + BigInt.fromI32(upperTickIdx).toString()
 
   let lowerTick = Tick.load(lowerTickId)
   let upperTick = Tick.load(upperTickId)
@@ -170,7 +125,6 @@ export function handleMint(event: MintEvent): void {
   if (lowerTick === null) {
     lowerTick = createTick(lowerTickId, lowerTickIdx, pool.id, event)
   }
-
   if (upperTick === null) {
     upperTick = createTick(upperTickId, upperTickIdx, pool.id, event)
   }
@@ -181,26 +135,27 @@ export function handleMint(event: MintEvent): void {
   upperTick.liquidityGross = upperTick.liquidityGross.plus(amount)
   upperTick.liquidityNet = upperTick.liquidityNet.minus(amount)
 
-  let poolPositionid = pool.id + "#" + event.params.owner.toHexString() + '#' + BigInt.fromI32(event.params.bottomTick).toString() + "#" +  BigInt.fromI32(event.params.topTick).toString()
-  let poolPosition = PoolPosition.load(poolPositionid)
-  if (poolPosition){
-    poolPosition.liquidity += event.params.liquidityAmount 
-  }
-  else{
-    poolPosition = new PoolPosition(poolPositionid)
-    poolPosition.pool = pool.id
-    poolPosition.lowerTick = lowerTick.id
-    poolPosition.upperTick = upperTick.id
-    poolPosition.liquidity = event.params.liquidityAmount
-    poolPosition.owner = event.params.owner
-  }
+  // bounded recent Mint
+  let mintId = event.transaction.hash.toHexString() + '#' + event.logIndex.toString()
+  let mint = new Mint(mintId)
+  mint.timestamp = event.block.timestamp
+  mint.blockNumber = event.block.number
+  mint.logIndex = event.logIndex
+  mint.pool = pool.id
+  mint.origin = event.transaction.from
+  mint.amount = event.params.liquidityAmount
+  mint.amount0 = amount0
+  mint.amount1 = amount1
+  mint.amountUSD = amountUSD
+  mint.tickLower = BigInt.fromI32(lowerTickIdx)
+  mint.tickUpper = BigInt.fromI32(upperTickIdx)
+  mint.save()
+  pushPoolTx('Mint', pool.id, 'm', mintId, MINT_RING_SIZE)
 
   token0.save()
   token1.save()
   pool.save()
-  poolPosition.save()
   factory.save()
-  mint.save()
   lowerTick.save()
   upperTick.save()
 
@@ -211,14 +166,12 @@ export function handleMint(event: MintEvent): void {
   updateTokenDayData(token1 as Token, event)
   updateTokenHourData(token0 as Token, event)
   updateTokenHourData(token1 as Token, event)
-
 }
 
 export function handleBurn(event: BurnEvent): void {
   let bundle = Bundle.load('1')!
   let poolAddress = event.address.toHexString()
   let pool = Pool.load(poolAddress)!
-  let burnFeeCache = BurnFeeCache.load('1')!
   let plugin = loadPoolPlugin(pool)
   let factory = Factory.load(FACTORY_ADDRESS)!
 
@@ -233,34 +186,19 @@ export function handleBurn(event: BurnEvent): void {
     .plus(amount1.times(token1.derivedMatic.times(bundle.maticPriceUSD)))
 
   if (plugin != null) {
-    let pluginFee = burnFeeCache.pluginFee.toBigDecimal()
-    plugin.collectedFeesToken0 += amount0.times(pluginFee).div(FEE_DENOMINATOR)
-    plugin.collectedFeesToken1 += amount1.times(pluginFee).div(FEE_DENOMINATOR)
-    plugin.collectedFeesUSD += amountUSD.times(pluginFee).div(FEE_DENOMINATOR)
-
+    let pluginFee = pool.burnPluginFee.toBigDecimal()
+    plugin.collectedFeesToken0 = plugin.collectedFeesToken0.plus(amount0.times(pluginFee).div(FEE_DENOMINATOR))
+    plugin.collectedFeesToken1 = plugin.collectedFeesToken1.plus(amount1.times(pluginFee).div(FEE_DENOMINATOR))
+    plugin.collectedFeesUSD = plugin.collectedFeesUSD.plus(amountUSD.times(pluginFee).div(FEE_DENOMINATOR))
     plugin.save()
   }
 
-  // reset tvl aggregates until new amounts calculated
-  factory.totalValueLockedMatic = factory.totalValueLockedMatic.minus(pool.totalValueLockedMatic)
-
   // update globals
   factory.txCount = factory.txCount.plus(ONE_BI)
-
-  // update token0 data
   token0.txCount = token0.txCount.plus(ONE_BI)
-  token0.totalValueLocked = token0.totalValueLocked.minus(amount0)
-  token0.totalValueLockedUSD = token0.totalValueLocked.times(token0.derivedMatic.times(bundle.maticPriceUSD))
-
-  // update token1 data
   token1.txCount = token1.txCount.plus(ONE_BI)
-  token1.totalValueLocked = token1.totalValueLocked.minus(amount1)
-  token1.totalValueLockedUSD = token1.totalValueLocked.times(token1.derivedMatic.times(bundle.maticPriceUSD))
-
-  // pool data
   pool.txCount = pool.txCount.plus(ONE_BI)
-  // Pools liquidity tracks the currently active liquidity given pools current tick.
-  // We only want to update it on burn if the position being burnt includes the current tick.
+
   if (
     pool.tick !== null &&
     BigInt.fromI32(event.params.bottomTick).le(pool.tick as BigInt) &&
@@ -269,38 +207,17 @@ export function handleBurn(event: BurnEvent): void {
     pool.liquidity = pool.liquidity.minus(event.params.liquidityAmount)
   }
 
-  pool.totalValueLockedToken0 = pool.totalValueLockedToken0.minus(amount0)
-  pool.totalValueLockedToken1 = pool.totalValueLockedToken1.minus(amount1)
-  pool.totalValueLockedMatic = pool.totalValueLockedToken0
-    .times(token0.derivedMatic)
-    .plus(pool.totalValueLockedToken1.times(token1.derivedMatic))
-  pool.totalValueLockedUSD = pool.totalValueLockedMatic.times(bundle.maticPriceUSD)
+  applyPoolTvlAmounts(
+    pool,
+    factory,
+    token0,
+    token1,
+    bundle,
+    amount0.times(BigDecimal.fromString('-1')),
+    amount1.times(BigDecimal.fromString('-1'))
+  )
 
-  // reset aggregates with new amounts
-  factory.totalValueLockedMatic = factory.totalValueLockedMatic.plus(pool.totalValueLockedMatic)
-  factory.totalValueLockedUSD = factory.totalValueLockedMatic.times(bundle.maticPriceUSD)
-
-  // burn entity
-  let transaction = loadTransaction(event)
-  let burn = new Burn(transaction.id + '#' + event.logIndex.toString())
-  burn.transaction = transaction.id
-  burn.timestamp = transaction.timestamp
-  burn.pool = pool.id
-  burn.token0 = pool.token0
-  burn.token1 = pool.token1
-  burn.owner = event.params.owner
-  burn.origin = event.transaction.from
-  burn.amount = event.params.liquidityAmount
-  burn.amount0 = amount0
-  burn.amount1 = amount1
-  burn.amountUSD = amountUSD
-  burn.tickLower = BigInt.fromI32(event.params.bottomTick)
-  burn.tickUpper = BigInt.fromI32(event.params.topTick)
-  burn.reserves0 = pool.totalValueLockedToken0
-  burn.reserves1 = pool.totalValueLockedToken1
-  burn.logIndex = event.logIndex
-
-  // tick entities
+  // tick entities (prune when liquidityGross drops to 0)
   let lowerTickId = poolAddress + '#' + BigInt.fromI32(event.params.bottomTick).toString()
   let upperTickId = poolAddress + '#' + BigInt.fromI32(event.params.topTick).toString()
   let lowerTick = Tick.load(lowerTickId)
@@ -310,27 +227,44 @@ export function handleBurn(event: BurnEvent): void {
   if (lowerTick != null) {
     lowerTick.liquidityGross = lowerTick.liquidityGross.minus(amount)
     lowerTick.liquidityNet = lowerTick.liquidityNet.minus(amount)
-    lowerTick.save()
+    if (lowerTick.liquidityGross.le(ZERO_BI)) {
+      store.remove('Tick', lowerTickId)
+    } else {
+      lowerTick.save()
+    }
   }
 
   if (upperTick != null) {
     upperTick.liquidityGross = upperTick.liquidityGross.minus(amount)
     upperTick.liquidityNet = upperTick.liquidityNet.plus(amount)
-    upperTick.save()
+    if (upperTick.liquidityGross.le(ZERO_BI)) {
+      store.remove('Tick', upperTickId)
+    } else {
+      upperTick.save()
+    }
   }
 
-  let poolPositionid = pool.id + "#" + event.params.owner.toHexString() + '#' + BigInt.fromI32(event.params.bottomTick).toString() + "#" +  BigInt.fromI32(event.params.topTick).toString()
-  let poolPosition = PoolPosition.load(poolPositionid)
-  if (poolPosition){
-    poolPosition.liquidity -= event.params.liquidityAmount 
-    poolPosition.save()
-  }
+  // bounded recent Burn
+  let burnId = event.transaction.hash.toHexString() + '#' + event.logIndex.toString()
+  let burn = new Burn(burnId)
+  burn.timestamp = event.block.timestamp
+  burn.blockNumber = event.block.number
+  burn.logIndex = event.logIndex
+  burn.pool = pool.id
+  burn.origin = event.transaction.from
+  burn.amount = event.params.liquidityAmount
+  burn.amount0 = amount0
+  burn.amount1 = amount1
+  burn.amountUSD = amountUSD
+  burn.tickLower = BigInt.fromI32(event.params.bottomTick)
+  burn.tickUpper = BigInt.fromI32(event.params.topTick)
+  burn.save()
+  pushPoolTx('Burn', pool.id, 'b', burnId, BURN_RING_SIZE)
 
   token0.save()
   token1.save()
   pool.save()
   factory.save()
-  burn.save()
 
   updateAlgebraDayData(event)
   updatePoolDayData(event)
@@ -339,14 +273,13 @@ export function handleBurn(event: BurnEvent): void {
   updateTokenDayData(token1 as Token, event)
   updateTokenHourData(token0 as Token, event)
   updateTokenHourData(token1 as Token, event)
-
 }
 
 export function handleSwap(event: SwapEvent): void {
   let bundle = Bundle.load('1')!
   let factory = Factory.load(FACTORY_ADDRESS)!
-  let swapFeeCache = SwapFeeCache.load('1')!
-  let pool = Pool.load(event.address.toHexString())!
+  let poolAddress = event.address.toHexString()
+  let pool = Pool.load(poolAddress)!
 
   let token0 = Token.load(pool.token0)!
   let token1 = Token.load(pool.token1)!
@@ -354,45 +287,32 @@ export function handleSwap(event: SwapEvent): void {
   let amount0 = convertTokenToDecimal(event.params.amount0, token0.decimals)
   let amount1 = convertTokenToDecimal(event.params.amount1, token1.decimals)
 
-  let swapFee = pool.fee
-  if(swapFeeCache.overrideFee > ZERO_BI){
-    swapFee = swapFeeCache.overrideFee
-    pool.overrideFee = swapFeeCache.overrideFee
-  }  
+  let swapFee = effectiveSwapFee(pool)
+  let pluginFee = pool.swapPluginFee
 
-  let pluginFee = swapFeeCache.pluginFee
+  let amount0Abs = amount0
+  let communityFeeToken0 = ZERO_BD
+  let communityFeeToken1 = ZERO_BD
+  if (amount0.lt(ZERO_BD)) {
+    amount0Abs = amount0.times(BigDecimal.fromString('-1'))
+  } else {
+    communityFeeToken0 = amount0
+      .times(swapFee)
+      .times(pool.communityFee.toBigDecimal())
+      .div(FEE_DENOMINATOR)
+      .div(COMMUNITY_FEE_DENOMINATOR)
+  }
 
- // need absolute amounts for volume
- let amount0Abs = amount0
- let amount0Net = amount0
- let communityFeeToken0 = ZERO_BD
- let communityFeeToken1 = ZERO_BD
- if (amount0.lt(ZERO_BD)) {
-   amount0Abs = amount0.times(BigDecimal.fromString('-1'))
- }
- else { 
-   // amount0 is the input token amount (includes fee)
-   // Community fee = amount * swapFee * communityFee / (FEE_DENOMINATOR * 1000)
-   communityFeeToken0 = amount0.times(swapFee.toBigDecimal()).times(pool.communityFee.toBigDecimal()).div(FEE_DENOMINATOR).div(COMMUNITY_FEE_DENOMINATOR)
-   let pluginFeeAmount = amount0.times(pluginFee.toBigDecimal()).div(FEE_DENOMINATOR)
-   // Only subtract fees that actually leave the pool (community fee + plugin fee)
-   // LP fees stay in the pool as part of TVL
-   amount0Net = amount0.minus(communityFeeToken0).minus(pluginFeeAmount)
-   amount0Abs = amount0
- } 
-
- let amount1Abs = amount1
- let amount1Net = amount1
- if (amount1.lt(ZERO_BD)) {
-   amount1Abs = amount1.times(BigDecimal.fromString('-1'))
- }
- else{
-   // amount1 is the input token amount (includes fee) 
-   communityFeeToken1 = amount1.times(swapFee.toBigDecimal()).times(pool.communityFee.toBigDecimal()).div(FEE_DENOMINATOR).div(COMMUNITY_FEE_DENOMINATOR)
-   let pluginFeeAmount = amount1.times(pluginFee.toBigDecimal()).div(FEE_DENOMINATOR)
-   amount1Abs = amount1
-   amount1Net = amount1.minus(communityFeeToken1).minus(pluginFeeAmount)
- }
+  let amount1Abs = amount1
+  if (amount1.lt(ZERO_BD)) {
+    amount1Abs = amount1.times(BigDecimal.fromString('-1'))
+  } else {
+    communityFeeToken1 = amount1
+      .times(swapFee)
+      .times(pool.communityFee.toBigDecimal())
+      .div(FEE_DENOMINATOR)
+      .div(COMMUNITY_FEE_DENOMINATOR)
+  }
 
   let amount0Matic = amount0Abs.times(token0.derivedMatic)
   let amount1Matic = amount1Abs.times(token1.derivedMatic)
@@ -400,7 +320,6 @@ export function handleSwap(event: SwapEvent): void {
   let amount0USD = amount0Matic.times(bundle.maticPriceUSD)
   let amount1USD = amount1Matic.times(bundle.maticPriceUSD)
 
-  // get amount that should be tracked only - div 2 because cant count both input and output as volume
   let amountTotalUSDTracked = getTrackedAmountUSD(amount0Abs, token0 as Token, amount1Abs, token1 as Token).div(
     BigDecimal.fromString('2')
   )
@@ -408,15 +327,13 @@ export function handleSwap(event: SwapEvent): void {
   let amountTotalMaticTracked = safeDiv(amountTotalUSDTracked, bundle.maticPriceUSD)
   let amountTotalUSDUntracked = amount0USD.plus(amount1USD).div(BigDecimal.fromString('2'))
 
-  let feesMatic = amountTotalMaticTracked.times(swapFee.toBigDecimal()).div(FEE_DENOMINATOR)
-  let feesUSD = amountTotalUSDTracked.times(swapFee.toBigDecimal()).div(FEE_DENOMINATOR)
-  let untrackedFees = amountTotalUSDUntracked.times(swapFee.toBigDecimal()).div(FEE_DENOMINATOR)
+  let feesMatic = amountTotalMaticTracked.times(swapFee).div(FEE_DENOMINATOR)
+  let feesUSD = amountTotalUSDTracked.times(swapFee).div(FEE_DENOMINATOR)
+  let untrackedFees = amountTotalUSDUntracked.times(swapFee).div(FEE_DENOMINATOR)
 
-  // Community fee calculations
   let communityFeesUSD = feesUSD.times(pool.communityFee.toBigDecimal()).div(COMMUNITY_FEE_DENOMINATOR)
   let communityFeesMatic = feesMatic.times(pool.communityFee.toBigDecimal()).div(COMMUNITY_FEE_DENOMINATOR)
 
-  // Algebra protocol fee = communityFee * algebraFee / 1000
   let algebraFeesUSD = ZERO_BD
   let vaultAddress = pool.communityVault.toHexString()
   if (vaultAddress != ZERO_ADDRESS) {
@@ -437,10 +354,6 @@ export function handleSwap(event: SwapEvent): void {
   factory.totalCommunityFeesMatic = factory.totalCommunityFeesMatic.plus(communityFeesMatic)
   factory.totalAlgebraFeesUSD = factory.totalAlgebraFeesUSD.plus(algebraFeesUSD)
 
-  // reset aggregate tvl before individual pool tvl updates
-  let currentPoolTvlMatic = pool.totalValueLockedMatic
-  factory.totalValueLockedMatic = factory.totalValueLockedMatic.minus(currentPoolTvlMatic)
-
   // pool volume
   pool.volumeToken0 = pool.volumeToken0.plus(amount0Abs)
   pool.volumeToken1 = pool.volumeToken1.plus(amount1Abs)
@@ -458,12 +371,9 @@ export function handleSwap(event: SwapEvent): void {
   pool.liquidity = event.params.liquidity
   pool.tick = BigInt.fromI32(event.params.tick as i32)
   pool.sqrtPrice = event.params.price
-  pool.totalValueLockedToken0 = pool.totalValueLockedToken0.plus(amount0Net)
-  pool.totalValueLockedToken1 = pool.totalValueLockedToken1.plus(amount1Net)
 
   // update token0 data
   token0.volume = token0.volume.plus(amount0Abs)
-  token0.totalValueLocked = token0.totalValueLocked.plus(amount0Net)
   token0.volumeUSD = token0.volumeUSD.plus(amountTotalUSDTracked)
   token0.untrackedVolumeUSD = token0.untrackedVolumeUSD.plus(amountTotalUSDUntracked)
   token0.feesUSD = token0.feesUSD.plus(feesUSD)
@@ -471,76 +381,68 @@ export function handleSwap(event: SwapEvent): void {
 
   // update token1 data
   token1.volume = token1.volume.plus(amount1Abs)
-  token1.totalValueLocked = token1.totalValueLocked.plus(amount1Net)
   token1.volumeUSD = token1.volumeUSD.plus(amountTotalUSDTracked)
   token1.untrackedVolumeUSD = token1.untrackedVolumeUSD.plus(amountTotalUSDUntracked)
   token1.feesUSD = token1.feesUSD.plus(feesUSD)
   token1.txCount = token1.txCount.plus(ONE_BI)
 
-  // updated pool ratess
+  // updated pool rates
   let prices = priceToTokenPrices(pool.sqrtPrice, token0 as Token, token1 as Token)
   pool.token0Price = prices[0]
   pool.token1Price = prices[1]
 
   let plugin = loadPoolPlugin(pool)
-
   if (plugin != null) {
-    if(amount0.lt(ZERO_BD)) {
-      plugin.collectedFeesToken1 += amount1.times(pluginFee.toBigDecimal()).div(FEE_DENOMINATOR)
+    if (amount0.lt(ZERO_BD)) {
+      plugin.collectedFeesToken1 = plugin.collectedFeesToken1.plus(
+        amount1.times(pluginFee.toBigDecimal()).div(FEE_DENOMINATOR)
+      )
     } else {
-      plugin.collectedFeesToken0 += amount0.times(pluginFee.toBigDecimal()).div(FEE_DENOMINATOR)
+      plugin.collectedFeesToken0 = plugin.collectedFeesToken0.plus(
+        amount0.times(pluginFee.toBigDecimal()).div(FEE_DENOMINATOR)
+      )
     }
-
-    plugin.collectedFeesUSD += amountTotalUSDTracked.times(pluginFee.toBigDecimal()).div(FEE_DENOMINATOR)
+    plugin.collectedFeesUSD = plugin.collectedFeesUSD.plus(
+      amountTotalUSDTracked.times(pluginFee.toBigDecimal()).div(FEE_DENOMINATOR)
+    )
     plugin.save()
   }
 
   pool.save()
 
-  // update USD pricing
-  bundle.maticPriceUSD = getEthPriceInUSD()
-  bundle.save()
+  // Only refresh bundle.maticPriceUSD when the reference stable pool swaps
+  if (poolAddress == STABLE_TOKEN_POOL) {
+    bundle.maticPriceUSD = getEthPriceInUSD()
+    bundle.save()
+  }
 
   token0.derivedMatic = findEthPerToken(token0 as Token)
   token1.derivedMatic = findEthPerToken(token1 as Token)
 
-  /**
-   * Things afffected by new USD rates
-   */
-  pool.totalValueLockedMatic = pool.totalValueLockedToken0
-    .times(token0.derivedMatic)
-    .plus(pool.totalValueLockedToken1.times(token1.derivedMatic))
-  pool.totalValueLockedUSD = pool.totalValueLockedMatic.times(bundle.maticPriceUSD)
+  // Swap amounts are pool balance deltas; subtract community fee that leaves the pool.
+  applyPoolTvlAmounts(
+    pool,
+    factory,
+    token0,
+    token1,
+    bundle,
+    amount0.minus(communityFeeToken0),
+    amount1.minus(communityFeeToken1)
+  )
 
-  factory.totalValueLockedMatic = factory.totalValueLockedMatic.plus(pool.totalValueLockedMatic)
-  factory.totalValueLockedUSD = factory.totalValueLockedMatic.times(bundle.maticPriceUSD)
-
-  token0.totalValueLockedUSD = token0.totalValueLocked.times(token0.derivedMatic).times(bundle.maticPriceUSD)
-  token1.totalValueLockedUSD = token1.totalValueLocked.times(token1.derivedMatic).times(bundle.maticPriceUSD)
-
-  // create Swap event
-  let transaction = loadTransaction(event)
-  let swap = new Swap(transaction.id + '#' + event.logIndex.toString())
-  swap.transaction = transaction.id
-  swap.timestamp = transaction.timestamp
+  // bounded recent Swap
+  let swapId = event.transaction.hash.toHexString() + '#' + event.logIndex.toString()
+  let swap = new Swap(swapId)
+  swap.timestamp = event.block.timestamp
+  swap.blockNumber = event.block.number
+  swap.logIndex = event.logIndex
   swap.pool = pool.id
-  swap.token0 = pool.token0
-  swap.token1 = pool.token1
-  swap.sender = event.params.sender
   swap.origin = event.transaction.from
-  swap.liquidity = event.params.liquidity
-  swap.recipient = event.params.recipient
   swap.amount0 = amount0
   swap.amount1 = amount1
-  swap.amountUSD = amountTotalUSDTracked
-  swap.tick = BigInt.fromI32(event.params.tick as i32)
-  swap.price = event.params.price
-  swap.reserves0 = pool.totalValueLockedToken0
-  swap.reserves1 = pool.totalValueLockedToken1
-  swap.overrideFee = swapFeeCache.overrideFee
-  swap.pluginFee = pluginFee
-  swap.fee = swapFee
-  swap.logIndex = event.logIndex
+  swap.amountUSD = amountTotalUSDTracked.gt(ZERO_BD) ? amountTotalUSDTracked : amountTotalUSDUntracked
+  swap.save()
+  pushPoolTx('Swap', pool.id, 's', swapId, SWAP_RING_SIZE)
 
   // interval data
   let algebraDayData = updateAlgebraDayData(event)
@@ -552,14 +454,14 @@ export function handleSwap(event: SwapEvent): void {
   let token0HourData = updateTokenHourData(token0 as Token, event)
   let token1HourData = updateTokenHourData(token1 as Token, event)
 
-  if(amount0.lt(ZERO_BD)){
-    pool.feesToken1 = pool.feesToken1.plus(amount1.times(swapFee.toBigDecimal()).div(FEE_DENOMINATOR))
-    poolDayData.feesToken1 = poolDayData.feesToken1.plus(amount1.times(swapFee.toBigDecimal()).div(FEE_DENOMINATOR))
+  if (amount0.lt(ZERO_BD)) {
+    pool.feesToken1 = pool.feesToken1.plus(amount1.times(swapFee).div(FEE_DENOMINATOR))
+    poolDayData.feesToken1 = poolDayData.feesToken1.plus(amount1.times(swapFee).div(FEE_DENOMINATOR))
   }
 
-  if(amount1.lt(ZERO_BD) ){
-    pool.feesToken0 = pool.feesToken0.plus(amount0.times(swapFee.toBigDecimal()).div(FEE_DENOMINATOR))
-    poolDayData.feesToken0 = poolDayData.feesToken0.plus(amount0.times(swapFee.toBigDecimal()).div(FEE_DENOMINATOR))
+  if (amount1.lt(ZERO_BD)) {
+    pool.feesToken0 = pool.feesToken0.plus(amount0.times(swapFee).div(FEE_DENOMINATOR))
+    poolDayData.feesToken0 = poolDayData.feesToken0.plus(amount0.times(swapFee).div(FEE_DENOMINATOR))
   }
 
   // update volume metrics
@@ -576,7 +478,7 @@ export function handleSwap(event: SwapEvent): void {
   poolDayData.volumeToken0 = poolDayData.volumeToken0.plus(amount0Abs)
   poolDayData.volumeToken1 = poolDayData.volumeToken1.plus(amount1Abs)
   poolDayData.feesUSD = poolDayData.feesUSD.plus(feesUSD)
-  
+
   poolHourData.untrackedVolumeUSD = poolHourData.untrackedVolumeUSD.plus(amountTotalUSDUntracked)
   poolHourData.volumeUSD = poolHourData.volumeUSD.plus(amountTotalUSDTracked)
   poolHourData.volumeToken0 = poolHourData.volumeToken0.plus(amount0Abs)
@@ -603,7 +505,6 @@ export function handleSwap(event: SwapEvent): void {
   token1HourData.untrackedVolumeUSD = token1HourData.untrackedVolumeUSD.plus(amountTotalUSDTracked)
   token1HourData.feesUSD = token1HourData.feesUSD.plus(feesUSD)
 
-  swap.save()
   token0DayData.save()
   token1DayData.save()
   algebraDayData.save()
@@ -620,16 +521,15 @@ export function handleSwap(event: SwapEvent): void {
 
 export function handleSetCommunityFee(event: CommunityFee): void {
   let pool = Pool.load(event.address.toHexString())
-  if (pool){
+  if (pool) {
     pool.communityFee = BigInt.fromI32(event.params.communityFeeNew)
-    pool.save() 
+    pool.save()
   }
-
 }
 
 export function handleSetCommunityVault(event: CommunityVault): void {
   let pool = Pool.load(event.address.toHexString())
-  if (pool){
+  if (pool) {
     pool.communityVault = event.params.newCommunityVault
     pool.save()
 
@@ -640,11 +540,8 @@ export function handleSetCommunityVault(event: CommunityVault): void {
         vault = new AlgebraCommunityVault(vaultAddress)
         vault.communityFeeReceiver = Address.fromHexString(ZERO_ADDRESS)
         vault.algebraFeeReceiver = Address.fromHexString(ZERO_ADDRESS)
-        vault.totalWithdrawnUSD = ZERO_BD
-        vault.totalAlgebraWithdrawnUSD = ZERO_BD
         vault.pools = [pool.id]
 
-        // Read algebraFee from the contract
         let vaultContract = AlgebraCommunityVaultContract.bind(event.params.newCommunityVault)
         let algebraFeeResult = vaultContract.try_algebraFee()
         if (!algebraFeeResult.reverted) {
@@ -654,11 +551,8 @@ export function handleSetCommunityVault(event: CommunityVault): void {
         }
 
         vault.save()
-
-        // Start indexing vault events
         CommunityVaultTemplate.create(event.params.newCommunityVault)
       } else {
-        // Add pool to existing vault's pools list
         let pools = vault.pools
         if (!pools.includes(pool.id)) {
           pools.push(pool.id)
@@ -671,34 +565,37 @@ export function handleSetCommunityVault(event: CommunityVault): void {
 }
 
 export function handleCollect(event: Collect): void {
-
+  let bundle = Bundle.load('1')!
   let poolAddress = event.address.toHexString()
   let pool = Pool.load(poolAddress)!
   let factory = Factory.load(FACTORY_ADDRESS)!
- 
- 
+
   let token0 = Token.load(pool.token0)!
-  let token1 = Token.load(pool.token1)! 
- 
-  // update globals
+  let token1 = Token.load(pool.token1)!
+
+  let amount0 = convertTokenToDecimal(event.params.amount0, token0.decimals)
+  let amount1 = convertTokenToDecimal(event.params.amount1, token1.decimals)
+
   factory.txCount = factory.txCount.plus(ONE_BI)
- 
-  // update token0 data
   token0.txCount = token0.txCount.plus(ONE_BI)
- 
-  // update token1 data
   token1.txCount = token1.txCount.plus(ONE_BI)
- 
-  // pool data
   pool.txCount = pool.txCount.plus(ONE_BI)
- 
+
+  applyPoolTvlAmounts(
+    pool,
+    factory,
+    token0,
+    token1,
+    bundle,
+    amount0.times(BigDecimal.fromString('-1')),
+    amount1.times(BigDecimal.fromString('-1'))
+  )
+
   token0.save()
   token1.save()
   pool.save()
   factory.save()
- 
 }
-
 
 export function handleSetTickSpacing(event: TickSpacing): void {
   let pool = Pool.load(event.address.toHexString())!
@@ -707,42 +604,22 @@ export function handleSetTickSpacing(event: TickSpacing): void {
 }
 
 export function handleChangeFee(event: ChangeFee): void {
-
   let pool = Pool.load(event.address.toHexString())!
   pool.fee = BigInt.fromI32(event.params.fee as i32)
   pool.save()
-
-  let fee = PoolFeeData.load(event.address.toHexString() + event.block.timestamp.toString())
-  if (fee == null){
-    fee = new PoolFeeData(event.block.timestamp.toString() + event.address.toHexString())
-    fee.pool = event.address.toHexString()
-    fee.fee = BigInt.fromI32(event.params.fee)
-    fee.timestamp = event.block.timestamp
-  }
-  else{
-    fee.fee = BigInt.fromI32(event.params.fee)  
-  }
-  updateFeeHourData(event, BigInt.fromI32(event.params.fee), ZERO_BI, ZERO_BI)
-  fee.save()
 }
 
 export function handleBurnFee(event: BurnFee): void {
-  let burnFeeCache = BurnFeeCache.load('1')!
-  burnFeeCache.pluginFee = BigInt.fromI32(event.params.pluginFee)
-  burnFeeCache.save()
+  let pool = Pool.load(event.address.toHexString())!
+  pool.burnPluginFee = BigInt.fromI32(event.params.pluginFee)
+  pool.save()
 }
 
 export function handleSwapFee(event: SwapFee): void {
-  let swapFeeCache = SwapFeeCache.load('1')!
-  swapFeeCache.overrideFee = BigInt.fromI32(event.params.overrideFee)
-  swapFeeCache.pluginFee = BigInt.fromI32(event.params.pluginFee)
-  swapFeeCache.save()
-
-  if (event.params.overrideFee > 0) {
-    updateFeeHourData(event, BigInt.fromI32(event.params.overrideFee), BigInt.fromI32(event.params.overrideFee), BigInt.fromI32(event.params.pluginFee))
-  } else if (event.params.pluginFee > 0) {
-    updateFeeHourData(event, ZERO_BI, ZERO_BI, BigInt.fromI32(event.params.pluginFee))
-  }
+  let pool = Pool.load(event.address.toHexString())!
+  pool.overrideFee = BigInt.fromI32(event.params.overrideFee)
+  pool.swapPluginFee = BigInt.fromI32(event.params.pluginFee)
+  pool.save()
 }
 
 export function handlePlugin(event: PluginEvent): void {
@@ -766,12 +643,10 @@ export function handlePlugin(event: PluginEvent): void {
     let contract = PluginABI.bind(event.params.newPluginAddress)
     let modulesCall = contract.try_getActiveModuleNames()
     if (!modulesCall.reverted) {
-      let res = modulesCall.value
-      plugin.activeModules = res
+      plugin.activeModules = modulesCall.value
+    } else {
+      plugin.activeModules = ['None']
     }
-    else {
-      plugin.activeModules = ["None"]
-    } 
   }
 
   plugin.save()

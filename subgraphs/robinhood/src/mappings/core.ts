@@ -1,0 +1,661 @@
+/* eslint-disable prefer-const */
+import {
+  Bundle,
+  Factory,
+  Pool,
+  Tick,
+  Plugin,
+  Token,
+  AlgebraCommunityVault,
+  Swap,
+  Mint,
+  Burn
+} from '../types/schema'
+import { PluginConfig } from '../types/Factory/Pool'
+import { Plugin as PluginABI } from '../types/templates/Pool/Plugin'
+import { BigDecimal, BigInt, Address, store } from '@graphprotocol/graph-ts'
+import {
+  Burn as BurnEvent,
+  Collect,
+  Initialize,
+  Fee as ChangeFee,
+  Mint as MintEvent,
+  Swap as SwapEvent,
+  CommunityFee,
+  CommunityVault,
+  TickSpacing,
+  Plugin as PluginEvent,
+  BurnFee,
+  SwapFee
+} from '../types/templates/Pool/Pool'
+import { convertTokenToDecimal, safeDiv } from '../utils'
+import { applyPoolTvlAmounts, effectiveSwapFee } from '../utils/tvl'
+import { ONE_BI, ZERO_BD, ZERO_BI, FEE_DENOMINATOR, ZERO_ADDRESS } from '../utils/constants'
+import { FACTORY_ADDRESS, STABLE_TOKEN_POOL } from '../utils/chain'
+import { findEthPerToken, getEthPriceInUSD, getTrackedAmountUSD, priceToTokenPrices } from '../utils/pricing'
+import {
+  updatePoolDayData,
+  updatePoolHourData,
+  updateTokenDayData,
+  updateTokenHourData,
+  updateAlgebraDayData,
+  updateAlgebraHourData
+} from '../utils/intervalUpdates'
+import { createTick } from '../utils/tick'
+import { pushPoolTx, SWAP_RING_SIZE, MINT_RING_SIZE, BURN_RING_SIZE } from '../utils/recentTx'
+import { CommunityVault as CommunityVaultTemplate } from '../types/templates'
+import { AlgebraCommunityVault as AlgebraCommunityVaultContract } from '../types/templates/CommunityVault/AlgebraCommunityVault'
+
+const COMMUNITY_FEE_DENOMINATOR = BigDecimal.fromString('1000')
+
+function loadPoolPlugin(pool: Pool): Plugin | null {
+  let pluginId = pool.plugin
+  return pluginId === null ? null : Plugin.load(pluginId)
+}
+
+export function handleInitialize(event: Initialize): void {
+  let pool = Pool.load(event.address.toHexString())!
+
+  pool.sqrtPrice = event.params.price
+  pool.tick = BigInt.fromI32(event.params.tick)
+  let token0 = Token.load(pool.token0)!
+  let token1 = Token.load(pool.token1)!
+  let prices = priceToTokenPrices(pool.sqrtPrice, token0 as Token, token1 as Token)
+  pool.token0Price = prices[0]
+  pool.token1Price = prices[1]
+  pool.save()
+
+  let bundle = Bundle.load('1')!
+  bundle.maticPriceUSD = getEthPriceInUSD()
+  bundle.save()
+
+  updatePoolDayData(event)
+  updatePoolHourData(event)
+
+  token0.derivedMatic = findEthPerToken(token0 as Token)
+  token1.derivedMatic = findEthPerToken(token1 as Token)
+  token0.save()
+  token1.save()
+}
+
+export function handleMint(event: MintEvent): void {
+  let bundle = Bundle.load('1')!
+  let poolAddress = event.address.toHexString()
+  let pool = Pool.load(poolAddress)!
+  let factory = Factory.load(FACTORY_ADDRESS)!
+
+  let token0 = Token.load(pool.token0)!
+  let token1 = Token.load(pool.token1)!
+
+  let amount0 = convertTokenToDecimal(event.params.amount0, token0.decimals)
+  let amount1 = convertTokenToDecimal(event.params.amount1, token1.decimals)
+
+  let amountUSD = amount0
+    .times(token0.derivedMatic.times(bundle.maticPriceUSD))
+    .plus(amount1.times(token1.derivedMatic.times(bundle.maticPriceUSD)))
+
+  // update globals
+  factory.txCount = factory.txCount.plus(ONE_BI)
+  token0.txCount = token0.txCount.plus(ONE_BI)
+  token1.txCount = token1.txCount.plus(ONE_BI)
+  pool.txCount = pool.txCount.plus(ONE_BI)
+
+  if (
+    pool.tick !== null &&
+    BigInt.fromI32(event.params.bottomTick).le(pool.tick as BigInt) &&
+    BigInt.fromI32(event.params.topTick).gt(pool.tick as BigInt)
+  ) {
+    pool.liquidity = pool.liquidity.plus(event.params.liquidityAmount)
+  }
+
+  applyPoolTvlAmounts(pool, factory, token0, token1, bundle, amount0, amount1)
+
+  pool.lastMintIndex = event.logIndex
+
+  // tick entities
+  let lowerTickIdx = event.params.bottomTick
+  let upperTickIdx = event.params.topTick
+
+  let lowerTickId = poolAddress + '#' + BigInt.fromI32(lowerTickIdx).toString()
+  let upperTickId = poolAddress + '#' + BigInt.fromI32(upperTickIdx).toString()
+
+  let lowerTick = Tick.load(lowerTickId)
+  let upperTick = Tick.load(upperTickId)
+
+  if (lowerTick === null) {
+    lowerTick = createTick(lowerTickId, lowerTickIdx, pool.id, event)
+  }
+  if (upperTick === null) {
+    upperTick = createTick(upperTickId, upperTickIdx, pool.id, event)
+  }
+
+  let amount = event.params.liquidityAmount
+  lowerTick.liquidityGross = lowerTick.liquidityGross.plus(amount)
+  lowerTick.liquidityNet = lowerTick.liquidityNet.plus(amount)
+  upperTick.liquidityGross = upperTick.liquidityGross.plus(amount)
+  upperTick.liquidityNet = upperTick.liquidityNet.minus(amount)
+
+  // bounded recent Mint
+  let mintId = event.transaction.hash.toHexString() + '#' + event.logIndex.toString()
+  let mint = new Mint(mintId)
+  mint.timestamp = event.block.timestamp
+  mint.blockNumber = event.block.number
+  mint.logIndex = event.logIndex
+  mint.pool = pool.id
+  mint.origin = event.transaction.from
+  mint.amount = event.params.liquidityAmount
+  mint.amount0 = amount0
+  mint.amount1 = amount1
+  mint.amountUSD = amountUSD
+  mint.tickLower = BigInt.fromI32(lowerTickIdx)
+  mint.tickUpper = BigInt.fromI32(upperTickIdx)
+  mint.save()
+  pushPoolTx('Mint', pool.id, 'm', mintId, MINT_RING_SIZE)
+
+  token0.save()
+  token1.save()
+  pool.save()
+  factory.save()
+  lowerTick.save()
+  upperTick.save()
+
+  updateAlgebraDayData(event)
+  updatePoolDayData(event)
+  updatePoolHourData(event)
+  updateTokenDayData(token0 as Token, event)
+  updateTokenDayData(token1 as Token, event)
+  updateTokenHourData(token0 as Token, event)
+  updateTokenHourData(token1 as Token, event)
+}
+
+export function handleBurn(event: BurnEvent): void {
+  let bundle = Bundle.load('1')!
+  let poolAddress = event.address.toHexString()
+  let pool = Pool.load(poolAddress)!
+  let plugin = loadPoolPlugin(pool)
+  let factory = Factory.load(FACTORY_ADDRESS)!
+
+  let token0 = Token.load(pool.token0)!
+  let token1 = Token.load(pool.token1)!
+
+  let amount0 = convertTokenToDecimal(event.params.amount0, token0.decimals)
+  let amount1 = convertTokenToDecimal(event.params.amount1, token1.decimals)
+
+  let amountUSD = amount0
+    .times(token0.derivedMatic.times(bundle.maticPriceUSD))
+    .plus(amount1.times(token1.derivedMatic.times(bundle.maticPriceUSD)))
+
+  if (plugin != null) {
+    let pluginFee = pool.burnPluginFee.toBigDecimal()
+    plugin.collectedFeesToken0 = plugin.collectedFeesToken0.plus(amount0.times(pluginFee).div(FEE_DENOMINATOR))
+    plugin.collectedFeesToken1 = plugin.collectedFeesToken1.plus(amount1.times(pluginFee).div(FEE_DENOMINATOR))
+    plugin.collectedFeesUSD = plugin.collectedFeesUSD.plus(amountUSD.times(pluginFee).div(FEE_DENOMINATOR))
+    plugin.save()
+  }
+
+  // update globals
+  factory.txCount = factory.txCount.plus(ONE_BI)
+  token0.txCount = token0.txCount.plus(ONE_BI)
+  token1.txCount = token1.txCount.plus(ONE_BI)
+  pool.txCount = pool.txCount.plus(ONE_BI)
+
+  if (
+    pool.tick !== null &&
+    BigInt.fromI32(event.params.bottomTick).le(pool.tick as BigInt) &&
+    BigInt.fromI32(event.params.topTick).gt(pool.tick as BigInt)
+  ) {
+    pool.liquidity = pool.liquidity.minus(event.params.liquidityAmount)
+  }
+
+  applyPoolTvlAmounts(
+    pool,
+    factory,
+    token0,
+    token1,
+    bundle,
+    amount0.times(BigDecimal.fromString('-1')),
+    amount1.times(BigDecimal.fromString('-1'))
+  )
+
+  // tick entities (prune when liquidityGross drops to 0)
+  let lowerTickId = poolAddress + '#' + BigInt.fromI32(event.params.bottomTick).toString()
+  let upperTickId = poolAddress + '#' + BigInt.fromI32(event.params.topTick).toString()
+  let lowerTick = Tick.load(lowerTickId)
+  let upperTick = Tick.load(upperTickId)
+  let amount = event.params.liquidityAmount
+
+  if (lowerTick != null) {
+    lowerTick.liquidityGross = lowerTick.liquidityGross.minus(amount)
+    lowerTick.liquidityNet = lowerTick.liquidityNet.minus(amount)
+    if (lowerTick.liquidityGross.le(ZERO_BI)) {
+      store.remove('Tick', lowerTickId)
+    } else {
+      lowerTick.save()
+    }
+  }
+
+  if (upperTick != null) {
+    upperTick.liquidityGross = upperTick.liquidityGross.minus(amount)
+    upperTick.liquidityNet = upperTick.liquidityNet.plus(amount)
+    if (upperTick.liquidityGross.le(ZERO_BI)) {
+      store.remove('Tick', upperTickId)
+    } else {
+      upperTick.save()
+    }
+  }
+
+  // bounded recent Burn
+  let burnId = event.transaction.hash.toHexString() + '#' + event.logIndex.toString()
+  let burn = new Burn(burnId)
+  burn.timestamp = event.block.timestamp
+  burn.blockNumber = event.block.number
+  burn.logIndex = event.logIndex
+  burn.pool = pool.id
+  burn.origin = event.transaction.from
+  burn.amount = event.params.liquidityAmount
+  burn.amount0 = amount0
+  burn.amount1 = amount1
+  burn.amountUSD = amountUSD
+  burn.tickLower = BigInt.fromI32(event.params.bottomTick)
+  burn.tickUpper = BigInt.fromI32(event.params.topTick)
+  burn.save()
+  pushPoolTx('Burn', pool.id, 'b', burnId, BURN_RING_SIZE)
+
+  token0.save()
+  token1.save()
+  pool.save()
+  factory.save()
+
+  updateAlgebraDayData(event)
+  updatePoolDayData(event)
+  updatePoolHourData(event)
+  updateTokenDayData(token0 as Token, event)
+  updateTokenDayData(token1 as Token, event)
+  updateTokenHourData(token0 as Token, event)
+  updateTokenHourData(token1 as Token, event)
+}
+
+export function handleSwap(event: SwapEvent): void {
+  let bundle = Bundle.load('1')!
+  let factory = Factory.load(FACTORY_ADDRESS)!
+  let poolAddress = event.address.toHexString()
+  let pool = Pool.load(poolAddress)!
+
+  let token0 = Token.load(pool.token0)!
+  let token1 = Token.load(pool.token1)!
+
+  let amount0 = convertTokenToDecimal(event.params.amount0, token0.decimals)
+  let amount1 = convertTokenToDecimal(event.params.amount1, token1.decimals)
+
+  let swapFee = effectiveSwapFee(pool)
+  let pluginFee = pool.swapPluginFee
+
+  let amount0Abs = amount0
+  let communityFeeToken0 = ZERO_BD
+  let communityFeeToken1 = ZERO_BD
+  if (amount0.lt(ZERO_BD)) {
+    amount0Abs = amount0.times(BigDecimal.fromString('-1'))
+  } else {
+    communityFeeToken0 = amount0
+      .times(swapFee)
+      .times(pool.communityFee.toBigDecimal())
+      .div(FEE_DENOMINATOR)
+      .div(COMMUNITY_FEE_DENOMINATOR)
+  }
+
+  let amount1Abs = amount1
+  if (amount1.lt(ZERO_BD)) {
+    amount1Abs = amount1.times(BigDecimal.fromString('-1'))
+  } else {
+    communityFeeToken1 = amount1
+      .times(swapFee)
+      .times(pool.communityFee.toBigDecimal())
+      .div(FEE_DENOMINATOR)
+      .div(COMMUNITY_FEE_DENOMINATOR)
+  }
+
+  let amount0Matic = amount0Abs.times(token0.derivedMatic)
+  let amount1Matic = amount1Abs.times(token1.derivedMatic)
+
+  let amount0USD = amount0Matic.times(bundle.maticPriceUSD)
+  let amount1USD = amount1Matic.times(bundle.maticPriceUSD)
+
+  let amountTotalUSDTracked = getTrackedAmountUSD(amount0Abs, token0 as Token, amount1Abs, token1 as Token).div(
+    BigDecimal.fromString('2')
+  )
+
+  let amountTotalMaticTracked = safeDiv(amountTotalUSDTracked, bundle.maticPriceUSD)
+  let amountTotalUSDUntracked = amount0USD.plus(amount1USD).div(BigDecimal.fromString('2'))
+
+  let feesMatic = amountTotalMaticTracked.times(swapFee).div(FEE_DENOMINATOR)
+  let feesUSD = amountTotalUSDTracked.times(swapFee).div(FEE_DENOMINATOR)
+  let untrackedFees = amountTotalUSDUntracked.times(swapFee).div(FEE_DENOMINATOR)
+
+  let communityFeesUSD = feesUSD.times(pool.communityFee.toBigDecimal()).div(COMMUNITY_FEE_DENOMINATOR)
+  let communityFeesMatic = feesMatic.times(pool.communityFee.toBigDecimal()).div(COMMUNITY_FEE_DENOMINATOR)
+
+  let algebraFeesUSD = ZERO_BD
+  let vaultAddress = pool.communityVault.toHexString()
+  if (vaultAddress != ZERO_ADDRESS) {
+    let vault = AlgebraCommunityVault.load(vaultAddress)
+    if (vault !== null && vault.algebraFee.gt(ZERO_BI)) {
+      algebraFeesUSD = communityFeesUSD.times(vault.algebraFee.toBigDecimal()).div(COMMUNITY_FEE_DENOMINATOR)
+    }
+  }
+
+  // global updates
+  factory.txCount = factory.txCount.plus(ONE_BI)
+  factory.totalVolumeMatic = factory.totalVolumeMatic.plus(amountTotalMaticTracked)
+  factory.totalVolumeUSD = factory.totalVolumeUSD.plus(amountTotalUSDTracked)
+  factory.untrackedVolumeUSD = factory.untrackedVolumeUSD.plus(amountTotalUSDUntracked)
+  factory.totalFeesMatic = factory.totalFeesMatic.plus(feesMatic)
+  factory.totalFeesUSD = factory.totalFeesUSD.plus(feesUSD)
+  factory.totalCommunityFeesUSD = factory.totalCommunityFeesUSD.plus(communityFeesUSD)
+  factory.totalCommunityFeesMatic = factory.totalCommunityFeesMatic.plus(communityFeesMatic)
+  factory.totalAlgebraFeesUSD = factory.totalAlgebraFeesUSD.plus(algebraFeesUSD)
+
+  // pool volume
+  pool.volumeToken0 = pool.volumeToken0.plus(amount0Abs)
+  pool.volumeToken1 = pool.volumeToken1.plus(amount1Abs)
+  pool.volumeUSD = pool.volumeUSD.plus(amountTotalUSDTracked)
+  pool.untrackedVolumeUSD = pool.untrackedVolumeUSD.plus(amountTotalUSDUntracked)
+  pool.feesUSD = pool.feesUSD.plus(feesUSD)
+  pool.untrackedFeesUSD = pool.untrackedFeesUSD.plus(untrackedFees)
+  pool.communityFeesToken0 = pool.communityFeesToken0.plus(communityFeeToken0)
+  pool.communityFeesToken1 = pool.communityFeesToken1.plus(communityFeeToken1)
+  pool.communityFeesUSD = pool.communityFeesUSD.plus(communityFeesUSD)
+  pool.algebraFeesUSD = pool.algebraFeesUSD.plus(algebraFeesUSD)
+  pool.txCount = pool.txCount.plus(ONE_BI)
+
+  // Update the pool with the new active liquidity, price, and tick.
+  pool.liquidity = event.params.liquidity
+  pool.tick = BigInt.fromI32(event.params.tick as i32)
+  pool.sqrtPrice = event.params.price
+
+  // update token0 data
+  token0.volume = token0.volume.plus(amount0Abs)
+  token0.volumeUSD = token0.volumeUSD.plus(amountTotalUSDTracked)
+  token0.untrackedVolumeUSD = token0.untrackedVolumeUSD.plus(amountTotalUSDUntracked)
+  token0.feesUSD = token0.feesUSD.plus(feesUSD)
+  token0.txCount = token0.txCount.plus(ONE_BI)
+
+  // update token1 data
+  token1.volume = token1.volume.plus(amount1Abs)
+  token1.volumeUSD = token1.volumeUSD.plus(amountTotalUSDTracked)
+  token1.untrackedVolumeUSD = token1.untrackedVolumeUSD.plus(amountTotalUSDUntracked)
+  token1.feesUSD = token1.feesUSD.plus(feesUSD)
+  token1.txCount = token1.txCount.plus(ONE_BI)
+
+  // updated pool rates
+  let prices = priceToTokenPrices(pool.sqrtPrice, token0 as Token, token1 as Token)
+  pool.token0Price = prices[0]
+  pool.token1Price = prices[1]
+
+  let plugin = loadPoolPlugin(pool)
+  if (plugin != null) {
+    if (amount0.lt(ZERO_BD)) {
+      plugin.collectedFeesToken1 = plugin.collectedFeesToken1.plus(
+        amount1.times(pluginFee.toBigDecimal()).div(FEE_DENOMINATOR)
+      )
+    } else {
+      plugin.collectedFeesToken0 = plugin.collectedFeesToken0.plus(
+        amount0.times(pluginFee.toBigDecimal()).div(FEE_DENOMINATOR)
+      )
+    }
+    plugin.collectedFeesUSD = plugin.collectedFeesUSD.plus(
+      amountTotalUSDTracked.times(pluginFee.toBigDecimal()).div(FEE_DENOMINATOR)
+    )
+    plugin.save()
+  }
+
+  pool.save()
+
+  // Only refresh bundle.maticPriceUSD when the reference stable pool swaps
+  if (poolAddress == STABLE_TOKEN_POOL) {
+    bundle.maticPriceUSD = getEthPriceInUSD()
+    bundle.save()
+  }
+
+  token0.derivedMatic = findEthPerToken(token0 as Token)
+  token1.derivedMatic = findEthPerToken(token1 as Token)
+
+  // Swap amounts are pool balance deltas; subtract community fee that leaves the pool.
+  applyPoolTvlAmounts(
+    pool,
+    factory,
+    token0,
+    token1,
+    bundle,
+    amount0.minus(communityFeeToken0),
+    amount1.minus(communityFeeToken1)
+  )
+
+  // bounded recent Swap
+  let swapId = event.transaction.hash.toHexString() + '#' + event.logIndex.toString()
+  let swap = new Swap(swapId)
+  swap.timestamp = event.block.timestamp
+  swap.blockNumber = event.block.number
+  swap.logIndex = event.logIndex
+  swap.pool = pool.id
+  swap.origin = event.transaction.from
+  swap.amount0 = amount0
+  swap.amount1 = amount1
+  swap.amountUSD = amountTotalUSDTracked.gt(ZERO_BD) ? amountTotalUSDTracked : amountTotalUSDUntracked
+  swap.save()
+  pushPoolTx('Swap', pool.id, 's', swapId, SWAP_RING_SIZE)
+
+  // interval data
+  let algebraDayData = updateAlgebraDayData(event)
+  let algebraHourData = updateAlgebraHourData(event)
+  let poolDayData = updatePoolDayData(event)
+  let poolHourData = updatePoolHourData(event)
+  let token0DayData = updateTokenDayData(token0 as Token, event)
+  let token1DayData = updateTokenDayData(token1 as Token, event)
+  let token0HourData = updateTokenHourData(token0 as Token, event)
+  let token1HourData = updateTokenHourData(token1 as Token, event)
+
+  if (amount0.lt(ZERO_BD)) {
+    pool.feesToken1 = pool.feesToken1.plus(amount1.times(swapFee).div(FEE_DENOMINATOR))
+    poolDayData.feesToken1 = poolDayData.feesToken1.plus(amount1.times(swapFee).div(FEE_DENOMINATOR))
+  }
+
+  if (amount1.lt(ZERO_BD)) {
+    pool.feesToken0 = pool.feesToken0.plus(amount0.times(swapFee).div(FEE_DENOMINATOR))
+    poolDayData.feesToken0 = poolDayData.feesToken0.plus(amount0.times(swapFee).div(FEE_DENOMINATOR))
+  }
+
+  // update volume metrics
+  algebraDayData.volumeMatic = algebraDayData.volumeMatic.plus(amountTotalMaticTracked)
+  algebraDayData.volumeUSD = algebraDayData.volumeUSD.plus(amountTotalUSDTracked)
+  algebraDayData.feesUSD = algebraDayData.feesUSD.plus(feesUSD)
+
+  algebraHourData.volumeMatic = algebraHourData.volumeMatic.plus(amountTotalMaticTracked)
+  algebraHourData.volumeUSD = algebraHourData.volumeUSD.plus(amountTotalUSDTracked)
+  algebraHourData.feesUSD = algebraHourData.feesUSD.plus(feesUSD)
+
+  poolDayData.volumeUSD = poolDayData.volumeUSD.plus(amountTotalUSDTracked)
+  poolDayData.untrackedVolumeUSD = poolDayData.untrackedVolumeUSD.plus(amountTotalUSDUntracked)
+  poolDayData.volumeToken0 = poolDayData.volumeToken0.plus(amount0Abs)
+  poolDayData.volumeToken1 = poolDayData.volumeToken1.plus(amount1Abs)
+  poolDayData.feesUSD = poolDayData.feesUSD.plus(feesUSD)
+
+  poolHourData.untrackedVolumeUSD = poolHourData.untrackedVolumeUSD.plus(amountTotalUSDUntracked)
+  poolHourData.volumeUSD = poolHourData.volumeUSD.plus(amountTotalUSDTracked)
+  poolHourData.volumeToken0 = poolHourData.volumeToken0.plus(amount0Abs)
+  poolHourData.volumeToken1 = poolHourData.volumeToken1.plus(amount1Abs)
+  poolHourData.feesUSD = poolHourData.feesUSD.plus(feesUSD)
+
+  token0DayData.volume = token0DayData.volume.plus(amount0Abs)
+  token0DayData.volumeUSD = token0DayData.volumeUSD.plus(amountTotalUSDTracked)
+  token0DayData.untrackedVolumeUSD = token0DayData.untrackedVolumeUSD.plus(amountTotalUSDTracked)
+  token0DayData.feesUSD = token0DayData.feesUSD.plus(feesUSD)
+
+  token0HourData.volume = token0HourData.volume.plus(amount0Abs)
+  token0HourData.volumeUSD = token0HourData.volumeUSD.plus(amountTotalUSDTracked)
+  token0HourData.untrackedVolumeUSD = token0HourData.untrackedVolumeUSD.plus(amountTotalUSDTracked)
+  token0HourData.feesUSD = token0HourData.feesUSD.plus(feesUSD)
+
+  token1DayData.volume = token1DayData.volume.plus(amount1Abs)
+  token1DayData.volumeUSD = token1DayData.volumeUSD.plus(amountTotalUSDTracked)
+  token1DayData.untrackedVolumeUSD = token1DayData.untrackedVolumeUSD.plus(amountTotalUSDTracked)
+  token1DayData.feesUSD = token1DayData.feesUSD.plus(feesUSD)
+
+  token1HourData.volume = token1HourData.volume.plus(amount1Abs)
+  token1HourData.volumeUSD = token1HourData.volumeUSD.plus(amountTotalUSDTracked)
+  token1HourData.untrackedVolumeUSD = token1HourData.untrackedVolumeUSD.plus(amountTotalUSDTracked)
+  token1HourData.feesUSD = token1HourData.feesUSD.plus(feesUSD)
+
+  token0DayData.save()
+  token1DayData.save()
+  algebraDayData.save()
+  algebraHourData.save()
+  token0HourData.save()
+  token1HourData.save()
+  poolHourData.save()
+  poolDayData.save()
+  factory.save()
+  pool.save()
+  token0.save()
+  token1.save()
+}
+
+export function handleSetCommunityFee(event: CommunityFee): void {
+  let pool = Pool.load(event.address.toHexString())
+  if (pool) {
+    pool.communityFee = BigInt.fromI32(event.params.communityFeeNew)
+    pool.save()
+  }
+}
+
+export function handleSetCommunityVault(event: CommunityVault): void {
+  let pool = Pool.load(event.address.toHexString())
+  if (pool) {
+    pool.communityVault = event.params.newCommunityVault
+    pool.save()
+
+    let vaultAddress = event.params.newCommunityVault.toHexString()
+    if (vaultAddress != ZERO_ADDRESS) {
+      let vault = AlgebraCommunityVault.load(vaultAddress)
+      if (vault === null) {
+        vault = new AlgebraCommunityVault(vaultAddress)
+        vault.communityFeeReceiver = Address.fromHexString(ZERO_ADDRESS)
+        vault.algebraFeeReceiver = Address.fromHexString(ZERO_ADDRESS)
+        vault.pools = [pool.id]
+
+        let vaultContract = AlgebraCommunityVaultContract.bind(event.params.newCommunityVault)
+        let algebraFeeResult = vaultContract.try_algebraFee()
+        if (!algebraFeeResult.reverted) {
+          vault.algebraFee = BigInt.fromI32(algebraFeeResult.value)
+        } else {
+          vault.algebraFee = ZERO_BI
+        }
+
+        vault.save()
+        CommunityVaultTemplate.create(event.params.newCommunityVault)
+      } else {
+        let pools = vault.pools
+        if (!pools.includes(pool.id)) {
+          pools.push(pool.id)
+          vault.pools = pools
+          vault.save()
+        }
+      }
+    }
+  }
+}
+
+export function handleCollect(event: Collect): void {
+  let bundle = Bundle.load('1')!
+  let poolAddress = event.address.toHexString()
+  let pool = Pool.load(poolAddress)!
+  let factory = Factory.load(FACTORY_ADDRESS)!
+
+  let token0 = Token.load(pool.token0)!
+  let token1 = Token.load(pool.token1)!
+
+  let amount0 = convertTokenToDecimal(event.params.amount0, token0.decimals)
+  let amount1 = convertTokenToDecimal(event.params.amount1, token1.decimals)
+
+  factory.txCount = factory.txCount.plus(ONE_BI)
+  token0.txCount = token0.txCount.plus(ONE_BI)
+  token1.txCount = token1.txCount.plus(ONE_BI)
+  pool.txCount = pool.txCount.plus(ONE_BI)
+
+  applyPoolTvlAmounts(
+    pool,
+    factory,
+    token0,
+    token1,
+    bundle,
+    amount0.times(BigDecimal.fromString('-1')),
+    amount1.times(BigDecimal.fromString('-1'))
+  )
+
+  token0.save()
+  token1.save()
+  pool.save()
+  factory.save()
+}
+
+export function handleSetTickSpacing(event: TickSpacing): void {
+  let pool = Pool.load(event.address.toHexString())!
+  pool.tickSpacing = BigInt.fromI32(event.params.newTickSpacing as i32)
+  pool.save()
+}
+
+export function handleChangeFee(event: ChangeFee): void {
+  let pool = Pool.load(event.address.toHexString())!
+  pool.fee = BigInt.fromI32(event.params.fee as i32)
+  pool.save()
+}
+
+export function handleBurnFee(event: BurnFee): void {
+  let pool = Pool.load(event.address.toHexString())!
+  pool.burnPluginFee = BigInt.fromI32(event.params.pluginFee)
+  pool.save()
+}
+
+export function handleSwapFee(event: SwapFee): void {
+  let pool = Pool.load(event.address.toHexString())!
+  pool.overrideFee = BigInt.fromI32(event.params.overrideFee)
+  pool.swapPluginFee = BigInt.fromI32(event.params.pluginFee)
+  pool.save()
+}
+
+export function handlePlugin(event: PluginEvent): void {
+  let pool = Pool.load(event.address.toHexString())!
+
+  let pluginAddress = event.params.newPluginAddress.toHexString()
+  if (pluginAddress == ZERO_ADDRESS) {
+    pool.plugin = null
+    pool.save()
+    return
+  }
+
+  let plugin = Plugin.load(pluginAddress)
+  if (plugin === null) {
+    plugin = new Plugin(pluginAddress)
+    plugin.pool = event.address.toHexString()
+    plugin.collectedFeesToken0 = ZERO_BD
+    plugin.collectedFeesToken1 = ZERO_BD
+    plugin.collectedFeesUSD = ZERO_BD
+
+    let contract = PluginABI.bind(event.params.newPluginAddress)
+    let modulesCall = contract.try_getActiveModuleNames()
+    if (!modulesCall.reverted) {
+      plugin.activeModules = modulesCall.value
+    } else {
+      plugin.activeModules = ['None']
+    }
+  }
+
+  plugin.save()
+  pool.plugin = plugin.id
+  pool.save()
+}
+
+export function handlePluginConfig(event: PluginConfig): void {
+  let pool = Pool.load(event.address.toHexString())!
+  pool.pluginConfig = event.params.newPluginConfig
+  pool.save()
+}

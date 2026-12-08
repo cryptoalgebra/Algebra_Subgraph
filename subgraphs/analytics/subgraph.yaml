@@ -1,0 +1,202 @@
+specVersion: 1.2.0
+description: Kittenswap HyperEVM unified analytics + farming (lean v3.0.1 — event-delta TVL, no getReserves eth_call)
+features:
+  - grafting
+indexerHints:
+  prune: 100000
+schema:
+  file: ./schema.graphql
+dataSources:
+  - kind: ethereum/contract
+    name: Factory
+    network: hyperevm
+    source:
+      address: '0x5f95E92c338e6453111Fc55ee66D4AafccE661A7'
+      abi: Factory
+      startBlock: 11022142
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/mappings/factory.ts
+      entities:
+        - Factory
+        - Bundle
+        - Pool
+        - Token
+      abis:
+        - name: Factory
+          file: ../../abis/factory.json
+        - name: ERC20
+          file: ../../abis/ERC20.json
+        - name: ERC20SymbolBytes
+          file: ../../abis/ERC20SymbolBytes.json
+        - name: ERC20NameBytes
+          file: ../../abis/ERC20NameBytes.json
+        - name: Pool
+          file: ../../abis/pool.json
+      eventHandlers:
+        - event: Pool(indexed address,indexed address,address)
+          handler: handlePoolCreated
+        - event: CustomPool(indexed address,indexed address,indexed address,address)
+          handler: handleCustomPoolCreated
+        - event: DefaultCommunityFee(uint16)
+          handler: handleNewCommunityFee
+  - kind: ethereum/contract
+    name: NonfungiblePositionManager
+    network: hyperevm
+    source:
+      address: '0x9ea4459c8DefBF561495d95414b9CF1E2242a3E2'
+      abi: NonfungiblePositionManager
+      startBlock: 11022142
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/mappings/position-manager.ts
+      entities:
+        - Pool
+        - Token
+        - Position
+        - Deposit
+        - PositionTransferCache
+      abis:
+        - name: NonfungiblePositionManager
+          file: ../../abis/NonfungiblePositionManager.json
+        - name: Pool
+          file: ../../abis/pool.json
+        - name: Factory
+          file: ../../abis/factory.json
+        - name: ERC20
+          file: ../../abis/ERC20.json
+      eventHandlers:
+        - event: Collect(indexed uint256,address,uint256,uint256)
+          handler: handleCollect
+        - event: DecreaseLiquidity(indexed uint256,uint128,uint256,uint256)
+          handler: handleDecreaseLiquidity
+        - event: IncreaseLiquidity(indexed uint256,uint128,uint128,uint256,uint256,address)
+          handler: handleIncreaseLiquidity
+          calls:
+            positions: NonfungiblePositionManager[event.address].positions(event.params.tokenId)
+            ownerOf: NonfungiblePositionManager[event.address].ownerOf(event.params.tokenId)
+        - event: Transfer(indexed address,indexed address,indexed uint256)
+          handler: handleTransfer
+  - kind: ethereum/contract
+    name: EternalFarming
+    network: hyperevm
+    source:
+      address: '0xf3b57fE4d5D0927C3A5e549CB6aF1866687e2D62'
+      abi: EternalFarming
+      startBlock: 11022142
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/mappings/eternal-farming.ts
+      entities:
+        - EternalFarming
+        - Deposit
+        - Reward
+        - Position
+      abis:
+        - name: EternalFarming
+          file: ../../abis/EternalFarming.json
+      eventHandlers:
+        - event: EternalFarmingCreated(indexed address,indexed address,indexed address,address,uint256,uint256,uint256,uint24)
+          handler: handleIncentiveCreated
+        - event: RewardClaimed(indexed address,uint256,indexed address,indexed address)
+          handler: handleRewardClaimed
+        - event: FarmEntered(indexed uint256,indexed bytes32,uint128)
+          handler: handleTokenStaked
+        - event: FarmEnded(indexed uint256,indexed bytes32,indexed address,address,address,uint256,uint256)
+          handler: handleTokenUnstaked
+        - event: IncentiveDeactivated(indexed bytes32)
+          handler: handleDeactivate
+        - event: RewardsRatesChanged(uint128,uint128,bytes32)
+          handler: handleRewardsRatesChanged
+        - event: RewardsAdded(uint256,uint256,bytes32)
+          handler: handleRewardsAdded
+        - event: RewardsCollected(uint256,bytes32,uint256,uint256)
+          handler: handleCollect
+        - event: RewardAmountsDecreased(uint256,uint256,bytes32)
+          handler: handleRewardDecreased
+templates:
+  - kind: ethereum/contract
+    name: Pool
+    network: hyperevm
+    source:
+      abi: Pool
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/mappings/core.ts
+      entities:
+        - Pool
+        - Token
+        - Tick
+        - Swap
+        - Mint
+        - Burn
+        - PoolTxRing
+        - Plugin
+      abis:
+        - name: Pool
+          file: ../../abis/pool.json
+        - name: Factory
+          file: ../../abis/factory.json
+        - name: ERC20
+          file: ../../abis/ERC20.json
+        - name: Plugin
+          file: ../../abis/plugin.json
+        - name: AlgebraCommunityVault
+          file: ../../abis/AlgebraCommunityVault.json
+      eventHandlers:
+        - event: Initialize(uint160,int24)
+          handler: handleInitialize
+        - event: Swap(indexed address,indexed address,int256,int256,uint160,uint128,int24)
+          handler: handleSwap
+        - event: SwapFee(indexed address,uint24,uint24)
+          handler: handleSwapFee
+        - event: Mint(address,indexed address,indexed int24,indexed int24,uint128,uint256,uint256)
+          handler: handleMint
+        - event: Burn(indexed address,indexed int24,indexed int24,uint128,uint256,uint256)
+          handler: handleBurn
+        - event: BurnFee(indexed address,uint24)
+          handler: handleBurnFee
+        - event: Fee(uint16)
+          handler: handleChangeFee
+        - event: Collect(indexed address,address,indexed int24,indexed int24,uint128,uint128)
+          handler: handleCollect
+        - event: CommunityFee(uint16)
+          handler: handleSetCommunityFee
+        - event: CommunityVault(address)
+          handler: handleSetCommunityVault
+        - event: TickSpacing(int24)
+          handler: handleSetTickSpacing
+        - event: Plugin(address)
+          handler: handlePlugin
+        - event: PluginConfig(uint8)
+          handler: handlePluginConfig
+  - kind: ethereum/contract
+    name: CommunityVault
+    network: hyperevm
+    source:
+      abi: AlgebraCommunityVault
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/mappings/vault.ts
+      entities:
+        - AlgebraCommunityVault
+      abis:
+        - name: AlgebraCommunityVault
+          file: ../../abis/AlgebraCommunityVault.json
+      eventHandlers:
+        - event: AlgebraFee(uint16)
+          handler: handleAlgebraFee
+        - event: CommunityFeeReceiver(address)
+          handler: handleCommunityFeeReceiver
+        - event: AlgebraFeeReceiver(address)
+          handler: handleAlgebraFeeReceiver
