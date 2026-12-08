@@ -18,6 +18,23 @@ Related handlers: tip-focused `subgraphs/analytics` (HyperEVM) + `subgraphs/robi
 
 ---
 
+## Local prepare / build (before deploy)
+
+```bash
+# HyperEVM tip package lives under subgraphs/analytics
+yarn prepare-network kitten-hyperevm
+cd subgraphs/analytics && yarn codegen && yarn build
+
+# Robinhood tip package lives under subgraphs/robinhood
+# (config/kitten-robinhood/{chain.ts,config.json})
+yarn prepare-network kitten-robinhood
+cd subgraphs/robinhood && yarn codegen && yarn build
+```
+
+`subgraphs/*/src/utils/chain.ts` is gitignored — generated from `config/<network>/chain.ts`.
+
+---
+
 ## Preferred deploy path (hours-scale, not week-scale)
 
 ### Option 1 — Near-tip `startBlock` + eth_call bootstrap (preferred for Option B)

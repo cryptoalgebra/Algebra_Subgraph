@@ -191,7 +191,7 @@ function processSubgraphTemplate(
   try {
     // Copy chain.ts to subgraph's utils directory only for subgraphs that need it
     // Farming and limits subgraphs don't need chain.ts as they don't use network constants
-    const needsChainFile = ['analytics'].includes(subgraphName);
+    const needsChainFile = ['analytics', 'robinhood'].includes(subgraphName);
     
     if (needsChainFile) {
       const chainUtilsDir = path.dirname(chainUtilsPath);
@@ -253,7 +253,7 @@ try {
   }
   
   // Process each subgraph
-  const subgraphs = ['analytics', 'farming', 'blocks', 'limits', 'alm'];
+  const subgraphs = ['analytics', 'robinhood', 'farming', 'blocks', 'limits', 'alm'];
   let processedCount = 0;
   
   for (const subgraphName of subgraphs) {
