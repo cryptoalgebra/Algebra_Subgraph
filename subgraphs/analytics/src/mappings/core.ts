@@ -26,6 +26,7 @@ import {
   Swap as SwapEvent,
   CommunityFee,
   CommunityVault,
+  TickFees,
   TickSpacing,
   Plugin as PluginEvent,
   SwapFee,
@@ -33,7 +34,7 @@ import {
   CommunityFeeTransfer
 } from '../types/templates/Pool/Pool'
 import { convertTokenToDecimal, loadTransaction, safeDiv } from '../utils'
-import { ONE_BI, ZERO_BD, ZERO_BI, FEE_DENOMINATOR, ZERO_ADDRESS, DYNAMIC_FEE_FLAG} from '../utils/constants'
+import { ONE_BI, ZERO_BD, ZERO_BI, ZERO_ADDRESS, DYNAMIC_FEE_FLAG} from '../utils/constants'
 import { FACTORY_ADDRESS } from '../utils/chain'
 import { findEthPerToken, getEthPriceInUSD, getTrackedAmountUSD, priceToTokenPrices } from '../utils/pricing'
 import {
@@ -45,6 +46,7 @@ import {
   updateAlgebraHourData,
   updateFeeHourData
 } from '../utils/intervalUpdates'
+import { updateBoundary, swapFeeRaw } from '../utils/tickFees'
 import { createTick } from '../utils/tick'
 import { CommunityVault as CommunityVaultTemplate } from '../types/templates'
 import { AlgebraCommunityVault as AlgebraCommunityVaultContract } from '../types/templates/CommunityVault/AlgebraCommunityVault'
@@ -61,10 +63,13 @@ export function handleInitialize(event: Initialize): void {
 
   pool.sqrtPrice = event.params.price
   pool.tick = BigInt.fromI32(event.params.tick)
-  pool.save()
-  // update token prices
   let token0 = Token.load(pool.token0)!
   let token1 = Token.load(pool.token1)!
+
+  let initialPrices = priceToTokenPrices(pool.sqrtPrice, token0, token1)
+  pool.token0Price = initialPrices[0]
+  pool.token1Price = initialPrices[1]
+  pool.save()
 
   // update Matic price now that prices could have changed
   let bundle = Bundle.load('1')!
@@ -201,7 +206,9 @@ export function handleMint(event: MintEvent): void {
   poolPosition.save()
   factory.save()
   mint.save()
+  updateBoundary(lowerTick)
   lowerTick.save()
+  updateBoundary(upperTick)
   upperTick.save()
 
   updateAlgebraDayData(event)
@@ -299,12 +306,14 @@ export function handleBurn(event: BurnEvent): void {
   if (lowerTick != null) {
     lowerTick.liquidityGross = lowerTick.liquidityGross.minus(amount)
     lowerTick.liquidityNet = lowerTick.liquidityNet.minus(amount)
+    updateBoundary(lowerTick)
     lowerTick.save()
   }
 
   if (upperTick != null) {
     upperTick.liquidityGross = upperTick.liquidityGross.minus(amount)
     upperTick.liquidityNet = upperTick.liquidityNet.plus(amount)
+    updateBoundary(upperTick)
     upperTick.save()
   }
 
@@ -343,7 +352,7 @@ export function handleSwap(event: SwapEvent): void {
   let amount0 = convertTokenToDecimal(event.params.amount0, token0.decimals)
   let amount1 = convertTokenToDecimal(event.params.amount1, token1.decimals)
 
-  // SwapFee is emitted right before Swap, its fee is the applied one (0 is a valid dynamic fee)
+  // SwapFee is emitted right before Swap, its fee is the initial one (0 is a valid dynamic fee)
   let swapFee = swapFeeCache.fee
   pool.overrideFee = swapFee
 
@@ -366,12 +375,12 @@ export function handleSwap(event: SwapEvent): void {
   // the fee token depends on the pool fee mode: 0 - input token, 1 - token0, 2 - token1
   let feeInToken0 = pool.feeMode == 0 ? zeroToOne : pool.feeMode == 1
   let feeOnInput = feeInToken0 == zeroToOne
-  // on the input the fee is a share of the curve input,
-  // on the output it is deducted from the gross output and curveOut is net of it
-  let feeRatio = feeOnInput
-    ? swapFee.toBigDecimal().div(FEE_DENOMINATOR)
-    : safeDiv(swapFee.toBigDecimal(), FEE_DENOMINATOR.minus(swapFee.toBigDecimal()))
-  let feeAmount = (feeOnInput ? curveIn : curveOut).times(feeRatio)
+
+  let rawIn = (zeroToOne ? event.params.amount0 : event.params.amount1).minus(swapFeeCache.pluginAmountIn)
+  let rawOut = (zeroToOne ? event.params.amount1 : event.params.amount0).neg().plus(swapFeeCache.pluginAmountOut)
+  let feeRaw = swapFeeRaw(pool, event.params.tick, event.params.price, feeOnInput ? rawIn : rawOut, feeInToken0, feeOnInput)
+  let feeAmount = convertTokenToDecimal(feeRaw, feeInToken0 ? token0.decimals : token1.decimals)
+  let feeRatio = safeDiv(feeAmount, feeOnInput ? curveIn : curveOut)
   let communityFeeAmount = feeAmount.times(pool.communityFee.toBigDecimal()).div(COMMUNITY_FEE_DENOMINATOR)
 
   let feeToken0 = feeInToken0 ? feeAmount : ZERO_BD
@@ -541,6 +550,8 @@ export function handleSwap(event: SwapEvent): void {
   swap.pluginAmountIn = pluginAmountIn
   swap.pluginAmountOut = pluginAmountOut
   swap.fee = swapFee
+  swap.feeAmountRaw = feeRaw
+  swap.feeInToken0 = feeInToken0
   swap.logIndex = event.logIndex
 
   // interval data
@@ -709,16 +720,11 @@ export function handleChangeFee(event: ChangeFee): void {
   pool.fee = BigInt.fromI32(event.params.fee as i32)
   pool.save()
 
-  let fee = PoolFeeData.load(event.address.toHexString() + event.block.timestamp.toString())
-  if (fee == null){
-    fee = new PoolFeeData(event.block.timestamp.toString() + event.address.toHexString())
-    fee.pool = event.address.toHexString()
-    fee.fee = BigInt.fromI32(event.params.fee)
-    fee.timestamp = event.block.timestamp
-  }
-  else{
-    fee.fee = BigInt.fromI32(event.params.fee)  
-  }
+  // Multiple swaps in one second can each change the current fee.
+  let fee = new PoolFeeData(event.transaction.hash.toHexString() + '#' + event.logIndex.toString())
+  fee.pool = pool.id
+  fee.fee = pool.fee
+  fee.timestamp = event.block.timestamp
   updateFeeHourData(event, BigInt.fromI32(event.params.fee), false)
   fee.save()
 }
@@ -807,4 +813,14 @@ export function handlePluginConfig(event: PluginConfig): void {
   let pool = Pool.load(event.address.toHexString())!
   pool.pluginConfig = event.params.newPluginConfig
   pool.save()
+}
+
+export function handleTickFees(event: TickFees): void {
+  let id = event.address.toHexString() + '#' + event.params.tick.toString()
+  let tick = Tick.load(id)
+  if (tick == null) return
+  tick.feeBelow = BigInt.fromI32(event.params.feeBelow)
+  tick.feeAbove = BigInt.fromI32(event.params.feeAbove)
+  tick.hasCustomFee = event.params.hasCustomFee
+  tick.save()
 }

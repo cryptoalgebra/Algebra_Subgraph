@@ -2,8 +2,8 @@
 import { FACTORY_ADDRESS, WHITELIST_TOKENS} from '../utils/chain'
 import { ZERO_BI, ONE_BI, ZERO_BD, ZERO_ADDRESS} from '../utils/constants'
 import { Factory, SwapFeeCache, PositionTransferCache } from '../types/schema'
-import { Pool as PoolEvent } from '../types/Factory/Factory'
-import { DefaultCommunityFee, CustomPool } from '../types/Factory/Factory'
+import { PoolWithNonce as PoolEvent } from '../types/Factory/Factory'
+import { DefaultCommunityFee } from '../types/Factory/Factory'
 import { Pool, Token, Bundle } from '../types/schema'
 import { Pool as PoolTemplate} from '../types/templates'
 import { fetchTokenSymbol, fetchTokenName, fetchTokenTotalSupply, fetchTokenDecimals } from '../utils/token'
@@ -13,41 +13,21 @@ export function handlePoolCreated(event: PoolEvent): void {
   let pool = event.params.pool.toHexString()
   let token0 = event.params.token0.toHexString()
   let token1 = event.params.token1.toHexString()
-  let deployer = ZERO_ADDRESS
   let timestamp = event.block.timestamp
   let blockNumber = event.block.number
 
-  createPool(pool, token0, token1, deployer, timestamp, blockNumber)
-}
-
-export function handleCustomPoolCreated(event: CustomPool): void {
-  let poolAddress = event.params.pool.toHexString()
-  let deployer = event.params.deployer.toHexString()
-
-  // `Pool` always fires before `CustomPool` in the same tx, so the entity
-  // should already exist here - patch the deployer onto it instead of
-  // creating a second entity.
-  let pool = Pool.load(poolAddress)
-  if (pool == null) {
-    let token0 = event.params.token0.toHexString()
-    let token1 = event.params.token1.toHexString()
-    createPool(poolAddress, token0, token1, deployer, event.block.timestamp, event.block.number)
-    return
-  }
-
-  pool.deployer = Address.fromString(deployer)
-  pool.save()
+  createPool(pool, token0, token1, event.params.poolNonce, timestamp, blockNumber)
 }
 
 function createPool(
   poolAddress: string,
   token0Address: string,
   token1Address: string,
-  deployer: string,
+  poolNonce: BigInt,
   timestamp: BigInt,
   blockNumber: BigInt
 ): void {
-  // guard against handling the same pool twice (e.g. Pool + CustomPool both firing for it)
+  // Keep the address as the entity ID even for pools of the same pair.
   if (Pool.load(poolAddress) != null) {
     return
   }
@@ -159,10 +139,12 @@ function createPool(
     token0.whitelistPools = newPools
   }
 
-  pool.deployer = Address.fromString(deployer)
+  token0.poolCount = token0.poolCount.plus(ONE_BI)
+  token1.poolCount = token1.poolCount.plus(ONE_BI)
+  pool.poolNonce = poolNonce
   pool.token0 = token0.id
   pool.token1 = token1.id
-  pool.fee = BigInt.fromI32(100)
+  pool.fee = ZERO_BI // Set by Fee during initialization
   pool.overrideFee = BigInt.fromI32(0)
   // the pool does not emit FeeMode on creation, the default mode is 0
   pool.feeMode = 0

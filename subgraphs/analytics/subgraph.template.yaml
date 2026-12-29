@@ -20,7 +20,7 @@ dataSources:
         - Token
       abis:
         - name: Factory
-          file: ../../abis/factory.json
+          file: ../../abis/edge/factory.json
         - name: ERC20
           file: ../../abis/ERC20.json
         - name: ERC20SymbolBytes
@@ -28,12 +28,10 @@ dataSources:
         - name: ERC20NameBytes
           file: ../../abis/ERC20NameBytes.json
         - name: Pool
-          file: ../../abis/pool.json
+          file: ../../abis/edge/pool.json
       eventHandlers:
-        - event: Pool(indexed address,indexed address,address)
+        - event: PoolWithNonce(indexed address,indexed address,indexed uint160,address)
           handler: handlePoolCreated
-        - event: CustomPool(indexed address,indexed address,indexed address,address)
-          handler: handleCustomPoolCreated
         - event: DefaultCommunityFee(uint16)
           handler: handleNewCommunityFee
   - kind: ethereum/contract
@@ -54,11 +52,11 @@ dataSources:
         - Deposit
       abis:
         - name: NonfungiblePositionManager
-          file: ../../abis/NonfungiblePositionManager.json
+          file: ../../abis/edge/NonfungiblePositionManager.json
         - name: Pool
-          file: ../../abis/pool.json
+          file: ../../abis/edge/pool.json
         - name: Factory
-          file: ../../abis/factory.json
+          file: ../../abis/edge/factory.json
         - name: ERC20
           file: ../../abis/ERC20.json
       eventHandlers:
@@ -86,15 +84,15 @@ templates:
         - Token
       abis:
         - name: Pool
-          file: ../../abis/pool.json
+          file: ../../abis/edge/pool.json
         - name: Factory
-          file: ../../abis/factory.json
+          file: ../../abis/edge/factory.json
         - name: ERC20
           file: ../../abis/ERC20.json
         - name: Plugin
           file: ../../abis/plugin.json
         - name: AlgebraCommunityVault
-          file: ../../abis/AlgebraCommunityVault.json
+          file: ../../abis/edge/AlgebraCommunityVault.json
       eventHandlers:
         - event: Initialize(uint160,int24)
           handler: handleInitialize
@@ -114,6 +112,8 @@ templates:
           handler: handleSetCommunityFee
         - event: CommunityVault(address)
           handler: handleSetCommunityVault
+        - event: TickFees(indexed int24,uint16,uint16,bool)
+          handler: handleTickFees
         - event: TickSpacing(int24)
           handler: handleSetTickSpacing
         - event: Plugin(address)
@@ -140,7 +140,7 @@ templates:
         - Token
       abis:
         - name: AlgebraCommunityVault
-          file: ../../abis/AlgebraCommunityVault.json
+          file: ../../abis/edge/AlgebraCommunityVault.json
         - name: ERC20
           file: ../../abis/ERC20.json
       eventHandlers:

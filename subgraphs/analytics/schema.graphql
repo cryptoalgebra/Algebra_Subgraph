@@ -90,15 +90,15 @@ type Pool @entity(immutable: false) {
   token0: Token!
   # token1
   token1: Token!
-  # plugin deploer, zero address for base pools
-  deployer: Bytes!
+  # Zero-based nonce within this sorted token pair
+  poolNonce: BigInt!
   # plugin of pool
   plugin: Plugin
   # plugin config
   pluginConfig: Int!
   # fee amount
   fee: BigInt!
-  # fee applied to the last swap (base or dynamic, 0 is a valid value)
+  # initial fee of the last swap (base or dynamic, 0 is a valid value)
   overrideFee: BigInt!
   # fee token: 0 - input token of each swap, 1 - always token0, 2 - always token1
   feeMode: Int!
@@ -193,6 +193,11 @@ type Tick @entity(immutable: false) {
   tickIdx: BigInt!
   # pointer to pool
   pool: Pool!
+  # Rates in millionths after crossing downwards or upwards, respectively
+  feeBelow: BigInt!
+  feeAbove: BigInt!
+  # Explicit zero rates are valid when enabled
+  hasCustomFee: Boolean!
   # total liquidity pool has as tick lower or upper
   liquidityGross: BigInt!
   # how much liquidity changes when tick crossed
@@ -456,8 +461,11 @@ type Swap @entity(immutable: true) {
   pluginAmountIn: BigDecimal!
   # amount of the output token taken by the plugin
   pluginAmountOut: BigDecimal!
-  # swap fee applied to this swap (base or dynamic)
+  # Initial fee in millionths. The rate may change on tick crossings.
   fee: BigInt!
+  # Fee in base units, reconstructed from price movement (output capping can affect rounding)
+  feeAmountRaw: BigInt!
+  feeInToken0: Boolean!
   # index within the txn
   logIndex: BigInt
 }
@@ -837,4 +845,10 @@ type FeeHourData @entity(immutable: false) {
   hasOverrideFee: Boolean!
   # last dynamic fee value during the hour (0 if the dynamic fee was not active)
   overrideFee: BigInt!
+}
+
+# Active boundaries grouped by tick index to avoid scanning every tick on swaps.
+type TickBucket @entity(immutable: false) {
+  id: ID!
+  indices: [Int!]!
 }

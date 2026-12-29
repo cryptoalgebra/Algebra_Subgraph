@@ -253,7 +253,7 @@ try {
   }
   
   // Process each subgraph
-  const subgraphs = ['analytics', 'farming', 'blocks', 'limits', 'alm'];
+  const subgraphs = network === 'edge-rh' ? ['analytics'] : ['analytics', 'farming', 'blocks', 'limits', 'alm'];
   let processedCount = 0;
   
   for (const subgraphName of subgraphs) {

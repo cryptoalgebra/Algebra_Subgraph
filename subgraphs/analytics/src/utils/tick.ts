@@ -15,6 +15,9 @@ export function createTick(tickId: string, tickIdx: i32, poolId: string, event: 
 
   tick.createdAtTimestamp = event.block.timestamp
   tick.createdAtBlockNumber = event.block.number
+  tick.feeBelow = ZERO_BI
+  tick.feeAbove = ZERO_BI
+  tick.hasCustomFee = false
   tick.liquidityGross = ZERO_BI
   tick.liquidityNet = ZERO_BI
   tick.liquidityProviderCount = ZERO_BI
